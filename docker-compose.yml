@@ -1,0 +1,48 @@
+services:
+  ydcloud-platform:
+    build: .
+    image: ${YD_IMAGE:-ydcloud-platform:latest}
+    container_name: ydcloud-platform
+    restart: unless-stopped
+    # Allow every active tenant holder to send CMSS DISCONNECT_VM before the
+    # container is forced down.  A short window was insufficient for
+    # multi-tenant shutdown and caused wedged guest SPICE listeners.
+    stop_grace_period: 300s
+    network_mode: host
+    env_file:
+      - path: ./data/proxy.env
+        required: false
+    environment:
+      TZ: Asia/Shanghai
+      PORT: "55088"
+      DATA_DIR: /data
+      PUBLIC_DIR: /app/public
+      PROTOCOL_ROOT: /app/protocol
+      CEM_SECRETS_PATH: /data/secrets/cem_env.json
+      YD_CAG_HOST: 127.0.0.1
+      YD_CAG_PORT: "18899"
+      YD_HOLD_HEARTBEAT_IDLE: "30"
+      YD_DESKTOP_CONNECT_TIMEOUT: "45"
+      YD_HOLDER_STOP_GRACE: "40"
+      YD_SHUTDOWN_STOP_TIMEOUT_SECS: "55"
+      YD_RECONNECT_SETTLE_SECS: "120"
+      YD_FORCED_RECONNECT_SETTLE_SECS: "150"
+      YD_BRIDGE_TIMEOUT_SECS: "300"
+      YD_TLS_AUTH_BACKOFF_BASE: "120"
+      RUST_LOG: info
+    healthcheck:
+      test:
+        - CMD
+        - python3
+        - -c
+        - "import urllib.request; urllib.request.urlopen('http://127.0.0.1:55088/api/health', timeout=3)"
+      interval: 30s
+      timeout: 5s
+      start_period: 20s
+      retries: 3
+    logging:
+      options:
+        max-size: 20m
+        max-file: "5"
+    volumes:
+      - ./data:/data

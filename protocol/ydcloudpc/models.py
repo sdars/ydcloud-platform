@@ -1,0 +1,121 @@
+from __future__ import annotations
+
+from dataclasses import dataclass, asdict, field
+from typing import Any
+import hashlib
+import uuid
+
+
+@dataclass
+class DeviceProfile:
+    client_type: str = "mobile_android"
+    device_uid: str = ""
+    device_name: str = "M2011K2C"
+    company_code: str = "ECloud"
+    client_version: str = "V3.5.8.v2"
+    device_type: str = "mobile"
+    device_model: str = "M2011K2C"
+    device_company: str = "Xiaomi"
+    ip_address: str = "10.0.2.15"
+    mac_address: str = "02:00:00:00:00:00"
+    operating_system: str = "Android"
+    operating_version: str = "14"
+    processor: str = "arm64-v8a"
+    ram: str = "8192"
+    disk_used: str = "0"
+    disk_total: str = "128000"
+    device_system: str = ""
+    client_profile: str = "android"
+
+    @staticmethod
+    def stable_for_account(account_id: str) -> "DeviceProfile":
+        h = hashlib.sha256(account_id.encode("utf-8")).hexdigest()
+        mac = ":".join(["02", h[0:2], h[2:4], h[4:6], h[6:8], h[8:10]])
+        return DeviceProfile(
+            device_uid=str(uuid.UUID(h[:32])),
+            device_name=f"M2011K2C-{h[:6]}",
+            mac_address=mac,
+            ip_address=f"10.{int(h[10:12],16)}.{int(h[12:14],16)}.{max(2,int(h[14:16],16))}",
+            device_system="Android_14",
+            client_profile="android",
+        )
+
+    def common_params(self) -> dict[str, Any]:
+        return {
+            "clientType": self.client_type,
+            "deviceUid": self.device_uid,
+            "deviceName": self.device_name,
+            "companyCode": self.company_code,
+            "clientVersion": self.client_version,
+            "deviceType": self.device_type,
+            "deviceModel": self.device_model,
+            "deviceCompany": self.device_company,
+            "ipAddress": self.ip_address,
+            "macAddress": self.mac_address,
+            "operatingSystem": self.operating_system,
+            "operatingVersion": self.operating_version,
+            "processor": self.processor,
+            "ram": self.ram,
+            "diskUsed": self.disk_used,
+            "diskTotal": self.disk_total,
+            "deviceSystem": self.device_system or f"{self.operating_system}_{self.operating_version}",
+        }
+
+    def to_json(self) -> dict[str, Any]:
+        return asdict(self)
+
+    @staticmethod
+    def from_json(data: dict[str, Any]) -> "DeviceProfile":
+        # Accept files written by older builds as well as future additive
+        # fields without turning a harmless schema upgrade into a bad login.
+        allowed = set(DeviceProfile.__dataclass_fields__)
+        clean = {k: v for k, v in data.items() if k in allowed}
+        return DeviceProfile(**clean)
+
+
+@dataclass
+class AccountConfig:
+    account_id: str
+    username: str
+    auth_type: str = "password"
+    password_ref: str | None = None
+    interval_seconds: int = 30
+    mode: str = "periodic"
+    machine_id: str | None = None
+    machine_name: str | None = None
+    instance_id: str | None = None
+    resource_pool_uid: str | None = None
+
+
+@dataclass
+class SessionState:
+    access_token: str | None = None
+    access_ticket: str | None = None
+    code: str | None = None
+    refresh_code: str | None = None
+    mobile: str | None = None
+    client_login_uid: str = field(default_factory=lambda: str(uuid.uuid4()))
+    server_login_uid: str | None = None
+    client_connect_id: str | None = None
+    last_connect_id: str | None = None
+    last_login_response: dict[str, Any] | None = None
+    # Durable desktop data-plane recovery state.  These fields deliberately
+    # live beside the protocol session state so a process restart cannot reset
+    # a failure streak and immediately hammer the CAG with another handshake.
+    desktop_fail_streak: int = 0
+    desktop_retry_at: float = 0.0
+    desktop_last_failure_at: float = 0.0
+    desktop_last_failure_kind: str = ""
+    desktop_last_error: str = ""
+    desktop_last_restart_at: float = 0.0
+    desktop_restart_count: int = 0
+
+    def to_json(self) -> dict[str, Any]:
+        return asdict(self)
+
+    @staticmethod
+    def from_json(data: dict[str, Any]) -> "SessionState":
+        # Older state files predate the recovery fields.  Ignore unknown keys
+        # so an additive schema change can never break login/session recovery.
+        allowed = set(SessionState.__dataclass_fields__)
+        return SessionState(**{k: v for k, v in data.items() if k in allowed})

@@ -1,0 +1,126 @@
+# 保活链路可靠性边界
+
+## 曾经的根因
+
+生产日志中 `desktop_holder.log` 出现：
+
+```text
+TypeError: Object of type bytes is not JSON serializable
+```
+
+协议状态里包含原始二进制帧、公钥 DER 和诊断字段。`desktop_holder` 在
+`connect()` 返回后直接把结果写状态文件；只要某个字段是 `bytes`，第二次状态
+写入就会崩溃。崩溃前留下的 `starting` 状态没有进程继续更新，调度器因此持续
+报告 `desktop session not ready`。
+
+## 修复的边界
+
+1. `ydcloudpc.json_safe` 是所有动态协议载荷的统一 JSON 出口。`bytes`、
+   `bytearray`、`memoryview` 只保留长度标记，不写入二进制内容；非有限浮点数、
+   超大集合和递归对象也有明确的可序列化表示。
+2. `desktop_holder.write_status()` 不再允许序列化异常杀死 holder；失败时写入
+   最小可恢复状态。holder 状态、bridge stdout、诊断日志都经过安全出口。
+3. holder 的存活判断使用 `/proc/<pid>/stat` 的启动 tick 和 `/proc/<pid>/cmdline`
+   校验进程身份，不能只依赖 `kill -0`。旧 PID 在容器重启或 PID 复用后不会被
+   误认成 holder，也不会被误杀。
+4. `start_desktop_session()` 和 `stop_desktop_session()` 使用 per-account 文件锁；
+   Rust 控制面另有进程内 operation lock。调度器与手动 `connect-now` 不会再同时
+   创建、停止同一个 holder。
+5. 启动等待以“桌面实际 live”或“holder 进程退出”为结束条件，不能因为一次
+   瞬时 `starting=false` 就提前判定失败。
+6. CEM 的 `updateSessionStatus` 是独立的状态上报接口。它返回临时 5xx / `EXCEPTION`
+   时会做短重试；若 CAG 桌面仍为 live，不会把已建立的桌面会话错误标记为保活失败。
+7. TLS 1.3 的 `KeyUpdate` 必须区分双向密钥。服务端发送
+   `KeyUpdate(request_update=0)` 时也要更新客户端接收密钥；旧实现只处理
+   `request_update=1`，会让下一条记录使用过期密钥并以 `TLS record
+   authentication failed` 断开。
+8. holder 已死亡时绝不能继续向 CEM 上报 `connectStatus=true`。否则远端会
+   保留一个“占用中”的旧桌面会话，后续每次 CAG TLS 握手都会被直接关闭，
+   形成永久 `TLS peer closed the connection` 循环。检测到 holder 不 live 时，
+   先上报 `connectStatus=false`、清空本地 connectId，再重新 machineConnect。
+9. TLS 故障必须区分本端握手错误和远端数据面不可达。CAG `step2=200` 且 ICE
+   已发送，但目标没有返回任何 TLS ServerHello 时，根因在云电脑侧 SPICE
+   监听器或其到 CAG 的路径。当前实现记录
+   `tls_server_hello_seen/tls_error_kind/datapath_unavailable`，不会再把它误判成
+   ClientHello 或本端密码套件问题。holder 遇到该分类会快速退出，避免在同一
+   故障上反复执行 step1/step2/TLS。
+10. **禁止把重启云电脑当作自动恢复手段。** 数据面故障只做持久化失败计数、
+    指数退避和诊断；重启只能由操作者在明确知悉影响后手动触发。
+    旧版本曾在连续失败后自动调用 `resourceOperate=restart`，这掩盖了心跳协议
+    错误并反复打断用户桌面，已从调度链路彻底移除。
+11. 持续模式的心跳不再每个 tick 重新拉 CSAP 和创建 holder。只有 holder 已
+    不 live 时才释放旧 CEM connectId、重新取 CSAP 并 machineConnect；正常
+    心跳只更新 CEM 状态。这样避免了高频探测干扰远端会话和 API 限流。
+12. CAG outband proxy 的保活必须使用原生协议：写入空闲达到 30 秒时发送
+    4 字节空 `0x0A` 帧（`0a 00 00 00`）。`0x1A` 是链路请求，不是心跳；旧实现
+    每 3.5 秒重复发送 108 字节 `0x1A`，会在约 10 分钟后被服务端关闭，并留下
+    无法立即重新握手的 guest 侧会话。
+13. 容器/进程退出必须先优雅停止 holder。Rust 控制面捕获 SIGTERM/SIGINT 后，
+    调用协议桥 `stop-session`：发送 CMSS DISCONNECT_VM、等待 holder 退出、
+    上报 `connectStatus=false`，全部完成后再退出。直接 SIGKILL holder 会让
+    guest SPICE 监听器挂起，之后每次 TLS 都在 ServerHello 前被关闭。
+    holder 默认等待 40 秒；后端每账号停止预算 55 秒；
+    `docker-compose.yml` 使用 300 秒 stop grace period，覆盖多租户顺序退出。
+14. 一个 holder 只负责一条 live 会话，会话断开后必须把失败交还给协议桥；
+    禁止 holder 在进程内每几秒自行重建 TLS。失败计数和指数退避由协议桥
+    持久化，所有调度入口共享同一 deadline，避免重连风暴掩盖真实错误。
+15. 优雅发送 `DISCONNECT_VM` 后，下一次 CAG/TLS 连接必须等待 guest 完成旧
+    会话拆除。实测 60 秒仍可能让新 TLS 连接收到旧会话残留记录，因此优雅断开
+    默认等待 120 秒；未确认断开、TLS 流失步或被迫 SIGKILL 时等待 150 秒。
+    该边界持久化到 `reconnect_marker.json`，容器重启不能绕过。DISCONNECT_VM
+    若是在 TLS 已经失步后补发，不能被算作干净拆除。
+    TLS record AES-GCM 认证失败属于密钥代际/协议流故障，首次退避 120 秒，
+    不在同一个故障上连续创建 3 条会话。
+16. 恢复 deadline 对 `persistent` 和 `periodic` 两种模式都生效，不能因为调度
+    模式或较短 interval 绕过退避。holder 若被 OOM/SIGKILL 杀死而来不及写
+    marker，下一次启动会根据最后一份含 TLS 的 status 合成 forced marker，
+    只补一次 150 秒静默期；已有 holder 自写 marker 不会被重复延长。
+17. holder 已经退出时，启动器必须优先报告本轮 `last_failure.json` 中的真实
+    协议原因，不能用最终的“holder process not running”覆盖 TLS/CAG 根因。
+18. 桌面握手不能沿用 12 秒的旧默认上限。实测冷启动在 TLS ServerHello 后仍可
+    需要更长时间完成 MAIN_INIT/main-link；holder 使用可配置的 45 秒上限，
+    避免把正常慢握手误判为 `desktop auth not established` 后断开重连。
+
+## 数据面故障判定
+
+```text
+step2_code == 200
+ice_sent == true
+tls == false
+tls_server_hello_seen == false
+tls_error_kind in {peer_closed_before_server_hello,
+                   timeout_before_server_hello,
+                   tls_alert_before_server_hello}
+=> datapath_unreachable
+```
+
+该分类之外的 TLS 错误仍按本端协议错误处理，不会触发任何远端重启。
+
+可用环境变量调整恢复策略：
+
+| 变量 | 默认值 | 含义 |
+|---|---:|---|
+| `YD_DATAPLANE_BACKOFF_BASE` | `30` | 失败退避基数（秒） |
+| `YD_DATAPLANE_BACKOFF_MAX` | `600` | 失败退避上限（秒） |
+| `YD_HOLD_HEARTBEAT_IDLE` | `30` | 原生 proxy 心跳空闲阈值（秒，运行时不接受低于 30） |
+| `YD_DESKTOP_CONNECT_TIMEOUT` | `45` | holder 单次 CAG/TLS/main-link 握手上限（秒，范围 15–90） |
+| `YD_HOLDER_STOP_GRACE` | `40` | holder 优雅退出等待（秒） |
+| `YD_SHUTDOWN_STOP_TIMEOUT_SECS` | `55` | 后端每账号停止预算（秒） |
+| `YD_RECONNECT_SETTLE_SECS` | `120` | 干净断开后的重连静默期（秒） |
+| `YD_FORCED_RECONNECT_SETTLE_SECS` | `150` | 未确认断开/TLS 流失步/强制终止后的静默期（秒） |
+| `YD_TLS_AUTH_BACKOFF_BASE` | `120` | TLS record 认证失败的首次退避（秒） |
+| `YD_BRIDGE_TIMEOUT_SECS` | `300` | 单次协议桥调用的外层超时（秒） |
+
+## 回归门禁
+
+`protocol/tests/test_protocol_boundaries.py` 与 `test_recovery.py`（共 35 项）覆盖二进制/非有限值、
+holder 状态写入、bridge 输出、进程身份、状态上报重试、数据面分类、退避、
+原生 4 字节心跳、单会话 holder、全模式退避、孤儿 TLS 会话静默期、断开静默期、
+TLS 认证失败长退避和“无自动重启路径”断言。Dockerfile 在构建镜像时执行：
+
+```text
+cd /app/protocol && python -m unittest discover -s tests -p 'test_*.py'
+```
+
+任何新增协议字段只要经过状态或 bridge 出口，都必须保持 JSON 可序列化；若新增
+进程/锁/重连路径，应同时补一条边界回归测试。

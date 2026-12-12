@@ -1,0 +1,995 @@
+#!/usr/bin/env python3
+"""JSON-line protocol bridge used by the Rust control plane."""
+from __future__ import annotations
+
+import argparse
+import dataclasses
+import json
+import os
+import sys
+import time
+import traceback
+from pathlib import Path
+from typing import Any
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+
+from ydcloudpc.builders import (
+    UPDATE_SESSION_STATUS_PATH,
+    connect_item,
+    normalize_machine_operate,
+    session_status_payload,
+)
+from ydcloudpc.config_store import ConfigStore
+from ydcloudpc.csap import extract_csap_targets, fetch_connect_str
+from ydcloudpc.desktop_session import (
+    desktop_status_live,
+    desktop_session_status,
+    extract_session_params_from_csap_summary,
+    start_desktop_session,
+    stop_desktop_session,
+)
+from ydcloudpc.env_config import CemEnvironment
+from ydcloudpc.json_safe import dumps as json_dumps
+from ydcloudpc.models import AccountConfig, DeviceProfile, SessionState
+from ydcloudpc.redaction import redact
+from ydcloudpc.real_transport import CemHttpTransport
+from ydcloudpc.recovery import (
+    TLS_RECORD_AUTH_FAILED,
+    TLS_STREAM_DESYNC,
+    backoff_seconds,
+    classify_desktop_failure,
+)
+from ydcloudpc.scheduler import CloudPcRunner
+from ydcloudpc.service import CloudPcProtocolClient, extract_machine_candidates, is_ok, response_message
+
+
+def out(ok: bool, data: Any = None, message: str = "") -> None:
+    # Bridge commands handle protocol frames as well as ordinary JSON values.
+    # Always project the response through the boundary serializer so a raw
+    # bytes field cannot turn a successful protocol operation into an empty
+    # stdout / Rust parse error.
+    try:
+        line = json_dumps({"ok": ok, "data": data, "message": message})
+    except Exception as exc:
+        line = json_dumps(
+            {
+                "ok": False,
+                "data": None,
+                "message": f"bridge serialization failed: {type(exc).__name__}: {exc}",
+            }
+        )
+    print(line, flush=True)
+
+
+def load_env(secrets_path: Path) -> CemEnvironment:
+    data = json.loads(Path(secrets_path).read_text(encoding="utf-8"))
+    return CemEnvironment.from_json(data)
+
+
+def build_client(args: argparse.Namespace):
+    runtime = Path(args.runtime)
+    store = ConfigStore(runtime)
+    env = load_env(Path(args.secrets))
+    log_dir = Path(args.log_dir) if args.log_dir else None
+    transport = CemHttpTransport(env, log_dir=log_dir, timeout=float(args.timeout), retries=2)
+    account = store.load_account(args.account_id)
+    device = store.load_device(args.account_id)
+    state = store.load_state(args.account_id)
+    client = CloudPcProtocolClient(transport, account, device, state)
+    return store, client, account, device, state, transport
+
+
+def save_all(store: ConfigStore, account_id: str, account: AccountConfig, device: DeviceProfile, state: SessionState) -> None:
+    store.save_account(account)
+    store.save_device(account_id, device)
+    store.save_state(account_id, state)
+
+
+def _public_status_dict(st: dict[str, Any]) -> dict[str, Any]:
+    """Project a holder status onto the operator-safe fields only."""
+    safe_keys = {
+        "connected",
+        "auth_stage",
+        "step2_code",
+        "tls",
+        "tls_server_hello_seen",
+        "tls_error_kind",
+        "tls_handshake_ms",
+        "tls_key_updates_in",
+        "tls_key_updates_out",
+        "tls_app_records_rx",
+        "tls_app_records_tx",
+        "tls_last_record_seq",
+        "tls_last_record_len",
+        "tls_last_record_inner_type",
+        "tls_recent_records",
+        "tls_post_handshake_types",
+        "tls_hs_buf_len",
+        "tls_server_app_seq_now",
+        "tls_stream_desync",
+        "tls_next_key_seq0_decrypts",
+        "tls_same_key_prev_seq_decrypts",
+        "tls_same_key_next_seq_decrypts",
+        "ice_sent",
+        "datapath_unavailable",
+        "session_uptime_sec",
+        "hold_heartbeats",
+        "hold_last_tx_age_sec",
+        "close_reason",
+        "close_at",
+        "server_disconnect_sent",
+        "proxy_mode",
+        "main_linked",
+        "ticket_ok",
+        "main_init_seen",
+        "agent_logon_sent",
+        "agent_logon_state",
+        "channels_list_seen",
+        "auth_complete",
+        "display_mode",
+        "display_frames",
+        "display_video_bytes",
+        "display_video_packets",
+        "cursor",
+        "input_modifiers",
+        "mouse_motion_acks",
+        "audio_mode",
+        "audio_start",
+        "audio_packets",
+        "audio_bytes",
+        "audio_payload_len",
+        "audio_volume",
+        "audio_mute",
+        "audio_latency_ms",
+        "record_start",
+        "record_packets",
+        "file_xfer_tasks",
+        "file_xfer_statuses",
+        "file_xfer_incoming",
+        "file_xfer_bytes_out",
+        "file_xfer_bytes_in",
+        "clipboard_text_len",
+        "clipboard_png_len",
+        "clipboard_offer_text_len",
+        "clipboard_offer_png_len",
+        "remote_clipboard_types",
+        "clipboard_requests",
+        "clipboard_grab_count",
+        "agent_caps_words",
+        "channel_rx_counts",
+        "logon_type",
+        "last_error",
+    }
+    out = {k: st.get(k) for k in safe_keys if k in st}
+    if "last_error" in out:
+        out["last_error"] = str(redact(str(out.get("last_error") or "")))[:500]
+    out["secondary_channels"] = [
+        {k: ch.get(k) for k in ("type", "seq", "ok", "error_code") if k in ch}
+        for ch in (st.get("secondary_channels") or [])
+    ]
+    return out
+
+
+def public_desktop_status(account_id: str) -> dict[str, Any]:
+    return _public_status_dict(desktop_session_status(account_id))
+
+
+def public_start_result(result: dict[str, Any]) -> dict[str, Any]:
+    if not isinstance(result, dict):
+        return {}
+    reason = ""
+    if not result.get("ok"):
+        reason = str(result.get("message") or result.get("last_error") or "")
+        reason = " ".join(reason.split())[:300]
+    return {
+        "ok": bool(result.get("ok")),
+        "reused": bool(result.get("reused")),
+        "starting": bool(result.get("starting")),
+        "status": _public_status_dict(result.get("status") or {}),
+        "message": "" if result.get("ok") else "desktop session not ready",
+        "reason": reason,
+    }
+
+def ensure_session_token(client: CloudPcProtocolClient) -> dict:
+    """trustDevice 通常只返回 accessTicket，需要 verifyAccessTicket 换取 accessToken。"""
+    info = {
+        "had_token_before": bool(client.state.access_token),
+        "had_ticket_before": bool(client.state.access_ticket),
+        "verified": False,
+        "has_token": bool(client.state.access_token),
+        "has_ticket": bool(client.state.access_ticket),
+        "raw": None,
+        "message": "",
+    }
+    if client.state.access_token:
+        info["message"] = "already has token"
+        return info
+    if not client.state.access_ticket:
+        info["message"] = "missing accessTicket"
+        return info
+    resp = client.verify_access_ticket()
+    info["verified"] = True
+    info["raw"] = resp
+    info["has_token"] = bool(client.state.access_token)
+    info["has_ticket"] = bool(client.state.access_ticket)
+    info["message"] = response_message(resp) if isinstance(resp, dict) else ""
+    return info
+
+
+def _post_session_status_with_retry(transport, payload: dict[str, Any], attempts: int = 3):
+    """Retry CEM's transient 5xx/EXCEPTION acknowledgements.
+
+    The desktop CAG session can be healthy while the separate CEM session
+    status endpoint temporarily returns ``业务异常``.  Do not turn a successful
+    CAG hold into a failed keepalive just because that reporting call is
+    briefly unavailable.
+    """
+    response = None
+    for index in range(max(1, attempts)):
+        rr = transport.post(UPDATE_SESSION_STATUS_PATH, payload)
+        response = rr.response
+        if is_ok(response):
+            return response, getattr(rr, "status_code", 200)
+        code = str((response or {}).get("errorCode") if isinstance(response, dict) else "")
+        state = str((response or {}).get("state") if isinstance(response, dict) else "").upper()
+        transient = (
+            int(getattr(rr, "status_code", 0) or 0) >= 500
+            or code in {"500", "502", "503", "504"}
+            or state == "EXCEPTION"
+        )
+        if not transient or index + 1 >= max(1, attempts):
+            return response, getattr(rr, "status_code", 0)
+        time.sleep(0.75 * (index + 1))
+    return response, 0
+
+
+def _release_control_session(transport, state: SessionState, connect_id: str | None):
+    """Tell CEM that the local desktop connection is no longer alive."""
+    if not connect_id:
+        return None, 0
+    response, http_status = _post_session_status_with_retry(
+        transport,
+        session_status_payload(
+            connect_status_items=[connect_item(connect_id, False)],
+            login_status="0",
+            login_uid=state.server_login_uid,
+            state=state,
+        ),
+    )
+    return response, http_status
+
+
+def _env_int(name: str, default: int, *, low: int, high: int) -> int:
+    try:
+        value = int(os.environ.get(name, str(default)))
+    except (TypeError, ValueError):
+        value = default
+    return max(low, min(high, value))
+
+
+def _desktop_failure_reason(desktop: Any, status: dict[str, Any] | None) -> str:
+    reason = ""
+    if isinstance(desktop, dict):
+        reason = str(desktop.get("reason") or desktop.get("message") or "")
+    if not reason and isinstance(status, dict):
+        reason = str(status.get("last_error") or status.get("message") or "")
+    return str(redact(" ".join(reason.split())))[:300]
+
+
+def _mark_desktop_success(state: SessionState) -> None:
+    state.desktop_fail_streak = 0
+    state.desktop_retry_at = 0.0
+    state.desktop_last_failure_kind = ""
+    state.desktop_last_error = ""
+
+
+def _record_desktop_failure(
+    state: SessionState,
+    desktop: Any,
+    status: dict[str, Any] | None,
+    fallback: str,
+    now: float,
+) -> dict[str, Any]:
+    effective_status = status if isinstance(status, dict) and status else {}
+    if not effective_status and isinstance(desktop, dict) and isinstance(desktop.get("status"), dict):
+        effective_status = desktop["status"]
+    reason = _desktop_failure_reason(desktop, effective_status) or str(redact(fallback))[:300]
+    kind = classify_desktop_failure(effective_status, reason)
+    streak = int(getattr(state, "desktop_fail_streak", 0) or 0) + 1
+    base_delay = _env_int("YD_DATAPLANE_BACKOFF_BASE", 30, low=5, high=300)
+    if kind in (TLS_RECORD_AUTH_FAILED, TLS_STREAM_DESYNC):
+        base_delay = _env_int("YD_TLS_AUTH_BACKOFF_BASE", 120, low=30, high=900)
+    delay = backoff_seconds(
+        streak,
+        base=base_delay,
+        cap=_env_int("YD_DATAPLANE_BACKOFF_MAX", 600, low=30, high=3600),
+    )
+    state.desktop_fail_streak = streak
+    state.desktop_retry_at = float(now + delay)
+    state.desktop_last_failure_at = float(now)
+    state.desktop_last_failure_kind = kind
+    state.desktop_last_error = reason
+    return {
+        "kind": kind,
+        "fail_streak": streak,
+        "retry_after": delay,
+        "reason": reason,
+    }
+
+
+def cmd_init_account(args: argparse.Namespace) -> None:
+    runtime = Path(args.runtime)
+    store = ConfigStore(runtime)
+    device = DeviceProfile.stable_for_account(args.account_id)
+    if args.device_uid:
+        device.device_uid = args.device_uid
+    if args.device_name:
+        device.device_name = args.device_name
+    if args.mac_address:
+        device.mac_address = args.mac_address
+    account = AccountConfig(
+        account_id=args.account_id,
+        username=args.username,
+        auth_type=args.auth_type,
+        interval_seconds=int(args.interval),
+        mode=args.mode,
+        machine_id=args.machine_id or None,
+        machine_name=args.machine_name or None,
+        instance_id=args.instance_id or None,
+        resource_pool_uid=args.resource_pool_uid or None,
+    )
+    state = SessionState()
+    save_all(store, args.account_id, account, device, state)
+    out(True, {"account": account.__dict__, "device": device.to_json()})
+
+
+def cmd_password_login(args: argparse.Namespace) -> None:
+    store, client, account, device, state, _ = build_client(args)
+    password = args.password or os.environ.get("YD_PW", "")
+    if not password:
+        out(False, message="缺少密码")
+        return
+    result = client.password_login(password)
+    verify_info = {}
+    if result.ok and not client.state.access_token and client.state.access_ticket:
+        verify_info = ensure_session_token(client)
+    save_all(store, args.account_id, account, device, client.state)
+    out(
+        bool(result.ok and (client.state.access_token or result.need_sms or result.need_trust)),
+        {
+            "need_sms": result.need_sms,
+            "need_trust": result.need_trust,
+            "has_token": bool(client.state.access_token),
+            "has_ticket": bool(client.state.access_ticket),
+            "mobile": client.state.mobile,
+            "verify": verify_info,
+            "raw": result.raw,
+        },
+        result.message,
+    )
+
+
+def cmd_send_sms(args: argparse.Namespace) -> None:
+    store, client, account, device, state, _ = build_client(args)
+    resp = client.send_sms(args.code_type, args.mobile)
+    save_all(store, args.account_id, account, device, client.state)
+    out(is_ok(resp), {"raw": resp}, response_message(resp))
+
+
+def cmd_sms_login(args: argparse.Namespace) -> None:
+    store, client, account, device, state, _ = build_client(args)
+    result = client.sms_login(args.code, args.mobile)
+    save_all(store, args.account_id, account, device, client.state)
+    out(result.ok, {"has_token": bool(client.state.access_token), "raw": result.raw}, result.message)
+
+
+def cmd_trust_device(args: argparse.Namespace) -> None:
+    store, client, account, device, state, _ = build_client(args)
+    result = client.trust_device(args.code, args.mobile)
+    verify_info = {}
+    if result.ok:
+        verify_info = ensure_session_token(client)
+    save_all(store, args.account_id, account, device, client.state)
+    ok = bool(result.ok and client.state.access_token)
+    out(ok, {
+        "has_token": bool(client.state.access_token),
+        "has_ticket": bool(client.state.access_ticket),
+        "verify": verify_info,
+        "raw": result.raw,
+    }, result.message or verify_info.get("message", ""))
+
+
+def cmd_two_factor(args: argparse.Namespace) -> None:
+    store, client, account, device, state, _ = build_client(args)
+    password = args.password or os.environ.get("YD_PW", "")
+    result = client.verify_two_factor_sms(args.code, password, args.mobile)
+    save_all(store, args.account_id, account, device, client.state)
+    out(result.ok, {"has_token": bool(client.state.access_token), "raw": result.raw}, result.message)
+
+
+def cmd_discover(args: argparse.Namespace) -> None:
+    store, client, account, device, state, _ = build_client(args)
+    ensure_session_token(client)
+    if not client.state.access_token:
+        save_all(store, args.account_id, account, device, client.state)
+        out(False, {"machines": [], "selected": None}, "未登录，缺少 accessToken")
+        return
+    machines = client.discover_machines()
+    if args.save_first and machines:
+        m = machines[0]
+        account.machine_id = str(m.get("machineId") or "") or account.machine_id
+        account.machine_name = str(m.get("machineName") or "") or account.machine_name
+        account.instance_id = str(m.get("instanceId") or "") or account.instance_id
+        account.resource_pool_uid = str(m.get("resourcePoolUid") or "") or account.resource_pool_uid
+    save_all(store, args.account_id, account, device, client.state)
+    out(True, {"machines": machines, "selected": {
+        "machine_id": account.machine_id,
+        "machine_name": account.machine_name,
+        "instance_id": account.instance_id,
+        "resource_pool_uid": account.resource_pool_uid,
+    }})
+
+
+def cmd_select_machine(args: argparse.Namespace) -> None:
+    store, client, account, device, state, _ = build_client(args)
+    if args.machine_id:
+        account.machine_id = args.machine_id
+    if args.machine_name:
+        account.machine_name = args.machine_name
+    if args.instance_id:
+        account.instance_id = args.instance_id
+    if args.resource_pool_uid:
+        account.resource_pool_uid = args.resource_pool_uid
+    save_all(store, args.account_id, account, device, client.state)
+    out(True, {"machine_id": account.machine_id, "machine_name": account.machine_name,
+               "instance_id": account.instance_id, "resource_pool_uid": account.resource_pool_uid})
+
+
+def cmd_operate(args: argparse.Namespace) -> None:
+    store, client, account, device, state, _ = build_client(args)
+    op = normalize_machine_operate(args.operate)
+    resp = client.resource_operate(op)
+    save_all(store, args.account_id, account, device, client.state)
+    out(is_ok(resp), {"raw": resp, "operate": op}, response_message(resp))
+
+
+def cmd_status(args: argparse.Namespace) -> None:
+    store, client, account, device, state, _ = build_client(args)
+    ensure_session_token(client)
+    save_all(store, args.account_id, account, device, client.state)
+    state = client.state
+    info = {
+        "account": account.__dict__ if hasattr(account, "__dict__") else account,
+        "device": device.to_json(),
+        "state": {
+            "has_token": bool(state.access_token),
+            "has_ticket": bool(state.access_ticket),
+            "mobile": state.mobile,
+            "server_login_uid": state.server_login_uid,
+            "last_connect_id": state.last_connect_id,
+            "client_login_uid": state.client_login_uid,
+        },
+        "desktop": public_desktop_status(args.account_id),
+    }
+    # dataclasses may not serialize cleanly
+    if hasattr(account, "account_id"):
+        info["account"] = {
+            "account_id": account.account_id,
+            "username": account.username,
+            "auth_type": account.auth_type,
+            "interval_seconds": account.interval_seconds,
+            "mode": account.mode,
+            "machine_id": account.machine_id,
+            "machine_name": account.machine_name,
+            "instance_id": account.instance_id,
+            "resource_pool_uid": account.resource_pool_uid,
+        }
+    out(True, info)
+
+
+def _fetch_csap(client: CloudPcProtocolClient, account: AccountConfig, log_dir: str | None = None):
+    device_info = client.get_device_info()
+    targets = extract_csap_targets(device_info, preferred_machine_id=account.machine_id)
+    if not targets:
+        raise RuntimeError("未从 getDeviceInfo/customLoginParams 发现可用 CAG/CSAP 目标")
+    # The account can expose several CAG generations.  The interactive CMSS
+    # proxy path used by this connector is the cag2 variant; the first entry
+    # may be a control-only gateway that accepts TLS but never emits REDQ or
+    # the main SPICE init sequence.
+    target = next((t for t in targets if "cag2" in (getattr(t, "cag_name", "") or "")), targets[0])
+    cag_host_override = os.environ.get("YD_CAG_HOST", "").strip()
+    cag_port_override = os.environ.get("YD_CAG_PORT", "").strip()
+    fetch_target = target
+    if cag_host_override:
+        fetch_target = dataclasses.replace(fetch_target, cag_addr=cag_host_override)
+    if cag_port_override:
+        fetch_target = dataclasses.replace(fetch_target, cag_port=int(cag_port_override))
+    result = fetch_connect_str(fetch_target, log_dir=log_dir, timeout=20.0, retries=1)
+    summary = result.summary()
+    # Use RAW native/parsed options (not redacted summary) for desktop session.
+    raw_opts = {}
+    for parsed in (result.native_parsed_args, result.parsed_args):
+        if isinstance(parsed, dict):
+            opts = parsed.get("options") or {}
+            if isinstance(opts, dict):
+                raw_opts.update(opts)
+            for item in parsed.get("pairs") or []:
+                if isinstance(item, dict) and item.get("option") is not None:
+                    raw_opts.setdefault(str(item.get("option")), item.get("value"))
+    def _as_int(v, default=0):
+        try:
+            return int(v)
+        except Exception:
+            return default
+    session_params = {
+        "ag_ip": str(cag_host_override or raw_opts.get("--ag-ip") or target.cag_addr or ""),
+        "ag_port": _as_int(cag_port_override or raw_opts.get("--ag-port") or target.cag_port or 8899, 8899),
+        "spice_key": str(raw_opts.get("-k") or ""),
+        "ice_port": _as_int(raw_opts.get("--proxy-sport") or 0, 0),
+        "dest_host": str(raw_opts.get("-h") or raw_opts.get("--hv6") or ""),
+        "dest_port": _as_int(raw_opts.get("-p") or 5100, 5100),
+        "vmid": str(raw_opts.get("--vmid") or target.machine_id or ""),
+        "guest_user": target.ad_user or "",
+        "guest_password": target.ad_password or "",
+        "logon_type": int(getattr(target, "logon_type", None) or 1),
+        "has_guest": bool(target.ad_user),
+        "mobile": str(getattr(client.state, "mobile", "") or account.username or ""),
+        "client_profile": str(getattr(client.device, "client_profile", "android") or "android"),
+    }
+    return {"summary": summary, "session_params": session_params, "target": target.to_json()}
+
+
+def _fetch_csap_summary(client: CloudPcProtocolClient, account: AccountConfig, log_dir: str | None = None):
+    return _fetch_csap(client, account, log_dir)["summary"]
+
+
+def cmd_ensure_connected(args: argparse.Namespace) -> None:
+    store, client, account, device, state, transport = build_client(args)
+    ensure_session_token(client)
+    if not client.state.access_token:
+        save_all(store, args.account_id, account, device, client.state)
+        out(False, message="未登录，缺少 accessToken")
+        return
+
+    def pre_connect():
+        try:
+            client.verify_access_ticket()
+        except Exception:
+            pass
+        try:
+            return _fetch_csap_summary(client, account, args.log_dir or None)
+        except Exception as exc:
+            return {"error": str(exc)}
+
+    runner = CloudPcRunner(transport, account, client.state, device, pre_connect=pre_connect, require_connect_id=True)
+    result = runner.connect_once()
+    control_ok = True
+    control_message = ""
+    if result.connected and result.connect_id:
+        resp, _ = _post_session_status_with_retry(
+            transport,
+            session_status_payload(
+                connect_status_items=[connect_item(result.connect_id, True)],
+                login_status="1",
+                login_uid=client.state.server_login_uid,
+                state=client.state,
+            ),
+        )
+        control_ok = is_ok(resp)
+        control_message = response_message(resp) if not control_ok else ""
+    save_all(store, args.account_id, account, device, client.state)
+    out(bool(result.connected), {
+        "connect_id": result.connect_id,
+        "preconnect": result.preconnect,
+        "control_ok": control_ok,
+        "control_message": control_message,
+    })
+
+
+def cmd_stop_session(args: argparse.Namespace) -> None:
+    """Gracefully close a held desktop without clearing the login session.
+
+    Container shutdown must use this path: killing the holder with SIGKILL
+    can leave the guest SPICE listener stuck and make every later TLS handshake
+    fail before ServerHello.  ``stop_desktop_session`` sends the CMSS
+    disconnect-vm record before SIGTERM; the CEM connectId is then released.
+    """
+    store, client, account, device, state, transport = build_client(args)
+    stop_result = {"ok": False}
+    try:
+        stop_result = stop_desktop_session(args.account_id)
+    except Exception as exc:
+        stop_result = {"ok": False, "message": f"{type(exc).__name__}: {exc}"}
+    release_resp = None
+    release_http_status = 0
+    if client.state.last_connect_id:
+        release_resp, release_http_status = _release_control_session(
+            transport, client.state, client.state.last_connect_id
+        )
+    release_ok = bool(is_ok(release_resp)) if isinstance(release_resp, dict) else not bool(client.state.last_connect_id)
+    client.state.last_connect_id = None
+    client.state.client_connect_id = None
+    _mark_desktop_success(client.state)
+    save_all(store, args.account_id, account, device, client.state)
+    out(True, {
+        "stopped": bool(stop_result.get("ok")),
+        "holder_stopped": bool(stop_result.get("stopped")),
+        "forced_kill": bool(stop_result.get("forced_kill")),
+        "release_ok": release_ok,
+        "release_http_status": release_http_status,
+    }, "")
+
+
+def cmd_keepalive_tick(args: argparse.Namespace) -> None:
+    store, client, account, device, state, transport = build_client(args)
+    ensure_session_token(client)
+    if not client.state.access_token:
+        save_all(store, args.account_id, account, device, client.state)
+        out(False, message="未登录")
+        return
+
+    mode = (account.mode or "periodic").lower()
+    desktop = {"ok": False}
+    csap_info = None
+
+    def pre_connect():
+        nonlocal csap_info, desktop
+        try:
+            client.verify_access_ticket()
+        except Exception:
+            pass
+        try:
+            csap_info = _fetch_csap(client, account, args.log_dir or None)
+            # 真正建立 CAG/桌面会话，避免只上报 CEM 导致卡在登录认证
+            desktop = public_start_result(start_desktop_session(args.account_id, csap_info["session_params"]))
+            summary = dict(csap_info.get("summary") or {})
+            summary["desktopSession"] = {
+                "ok": bool(desktop.get("ok")),
+                "reused": bool(desktop.get("reused")),
+                "status": desktop.get("status") or {},
+                "message": desktop.get("message") or "",
+            }
+            return summary
+        except Exception as exc:
+            desktop = {"ok": False, "message": str(exc)}
+            return {"error": str(exc), "desktopSession": desktop}
+
+    runner = CloudPcRunner(transport, account, client.state, device, pre_connect=pre_connect, require_connect_id=True)
+    try:
+        now = time.time()
+        ds = public_desktop_status(args.account_id)
+        live_before = desktop_status_live(ds)
+
+        # A failed guest data plane must not be hammered every scheduler tick.
+        # The retry deadline is persisted in SessionState so it survives bridge
+        # process restarts and is honoured even when the Rust scheduler wakes us
+        # early.
+        retry_at = float(getattr(state, "desktop_retry_at", 0.0) or 0.0)
+        # Recovery deadlines are protocol safety state, not a mode preference.
+        # Periodic tenants must obey them too; otherwise an interval of a few
+        # seconds can recreate the same CAG/TLS reconnect storm that persistent
+        # mode is explicitly protected from.
+        if not live_before and retry_at > now:
+            retry_after = max(1, min(3600, int(retry_at - now)))
+            out(False, {
+                "mode": mode,
+                "action": "recovery_backoff",
+                "desktop": ds,
+                "failure_kind": str(getattr(state, "desktop_last_failure_kind", "") or ""),
+                "fail_streak": int(getattr(state, "desktop_fail_streak", 0) or 0),
+                "last_error": str(getattr(state, "desktop_last_error", "") or ""),
+                "retry_after": retry_after,
+            }, f"desktop recovery backoff: retry in {retry_after}s")
+            return
+
+        release_info: dict[str, Any] = {}
+
+        # 持续模式：已有连接只做 CEM 心跳，不重复拉 CSAP、不抢 holder。
+        # 周期模式：为避免云电脑停在登录认证，同样保持连接/桌面会话。
+        if client.state.last_connect_id and mode == "persistent":
+            if live_before:
+                resp, control_http_status = _post_session_status_with_retry(
+                    transport,
+                    session_status_payload(
+                        connect_status_items=[connect_item(client.state.last_connect_id, True)],
+                        login_status="1",
+                        login_uid=client.state.server_login_uid,
+                        state=client.state,
+                    ),
+                )
+                control_ok = is_ok(resp) if isinstance(resp, dict) else False
+                warning = "" if control_ok else (
+                    response_message(resp) if isinstance(resp, dict) else "CEM 状态上报暂不可用"
+                )
+                # The live CAG holder is authoritative.  A CEM reporting
+                # outage must not tear down a healthy desktop.
+                _mark_desktop_success(client.state)
+                save_all(store, args.account_id, account, device, client.state)
+                out(True, {
+                    "mode": mode,
+                    "action": "heartbeat",
+                    "connect_id": client.state.last_connect_id,
+                    "desktop": ds,
+                    "control_ok": control_ok,
+                    "control_http_status": control_http_status,
+                    "warning": warning,
+                    "raw": resp,
+                }, "")
+                return
+
+            # The CEM session is stale.  Release it before creating a new
+            # machineConnect entry, then continue in this same tick instead of
+            # returning and allocating another 30-second retry cycle.
+            release_resp, release_http_status = _release_control_session(
+                transport, client.state, client.state.last_connect_id
+            )
+            release_ok = is_ok(release_resp) if isinstance(release_resp, dict) else False
+            release_info = {
+                "ok": release_ok,
+                "http_status": release_http_status,
+                "message": response_message(release_resp) if not release_ok and isinstance(release_resp, dict) else "",
+            }
+            client.state.last_connect_id = None
+            client.state.client_connect_id = None
+            save_all(store, args.account_id, account, device, client.state)
+
+        result = runner.connect_once()
+        ds = public_desktop_status(args.account_id)
+        desktop_ok = desktop_status_live(ds)
+        control_ok = True
+        control_message = ""
+        control_http_status = 0
+
+        if result.connected and result.connect_id and desktop_ok:
+            resp, control_http_status = _post_session_status_with_retry(
+                transport,
+                session_status_payload(
+                    connect_status_items=[connect_item(result.connect_id, True)],
+                    login_status="1",
+                    login_uid=client.state.server_login_uid,
+                    state=client.state,
+                ),
+            )
+            control_ok = is_ok(resp)
+            control_message = response_message(resp) if not control_ok else ""
+            _mark_desktop_success(client.state)
+            save_all(store, args.account_id, account, device, client.state)
+            out(True, {
+                "mode": mode,
+                "action": "connect_hold",
+                "connect_id": result.connect_id,
+                "desktop": ds,
+                "desktop_start": desktop,
+                "preconnect": result.preconnect,
+                "control_ok": control_ok,
+                "control_http_status": control_http_status,
+                "control_message": control_message,
+            }, "")
+            return
+
+        # The CAG holder or CEM session did not become usable.  Always release
+        # any connectId obtained above so the next attempt starts clean.
+        if result.connected and result.connect_id:
+            release_resp, release_http_status = _release_control_session(
+                transport, client.state, result.connect_id
+            )
+            release_info = {
+                "ok": is_ok(release_resp) if isinstance(release_resp, dict) else False,
+                "http_status": release_http_status,
+                "message": response_message(release_resp)
+                if isinstance(release_resp, dict) and not is_ok(release_resp)
+                else "",
+            }
+        client.state.last_connect_id = None
+        client.state.client_connect_id = None
+
+        failure_status = (
+            desktop.get("status")
+            if isinstance(desktop, dict) and isinstance(desktop.get("status"), dict) and desktop.get("status")
+            else (ds if isinstance(ds, dict) else {})
+        )
+        # The handshake can take over a minute.  A deadline based on the
+        # timestamp captured before connect() can already be in the past by
+        # the time the failure is recorded, defeating recovery backoff and
+        # hammering CAG on every scheduler tick.
+        failure = _record_desktop_failure(
+            client.state,
+            desktop,
+            failure_status,
+            "desktop session not ready",
+            time.time(),
+        )
+        if desktop_ok:
+            # Extremely defensive: if the holder became live between the two
+            # reads but machineConnect did not return a usable connectId, keep
+            # the desktop and retry only the CEM session next tick.
+            failure["kind"] = "cem_session_failed"
+
+        save_all(store, args.account_id, account, device, client.state)
+        retry_after = max(1, min(3600, int(float(client.state.desktop_retry_at or 0.0) - time.time())))
+        message = failure.get("reason") or "desktop session not ready"
+        out(False, {
+            "mode": mode,
+            "action": "connect_failed",
+            # This connectId was released above; never persist it as active.
+            "connect_id": None,
+            "desktop": ds,
+            "desktop_start": desktop,
+            "preconnect": result.preconnect,
+            "release": release_info,
+            "failure": failure,
+            "retry_after": retry_after,
+        }, message)
+    except Exception as exc:
+        client.state.last_connect_id = None
+        client.state.client_connect_id = None
+        failure = _record_desktop_failure(
+            client.state,
+            desktop,
+            public_desktop_status(args.account_id),
+            str(exc),
+            time.time(),
+        )
+        save_all(store, args.account_id, account, device, client.state)
+        retry_after = max(1, min(3600, int(float(client.state.desktop_retry_at or 0.0) - time.time())))
+        out(False, {
+            "mode": mode,
+            "action": "error",
+            "desktop": public_desktop_status(args.account_id),
+            "failure": failure,
+            "retry_after": retry_after,
+        }, str(exc))
+
+
+def cmd_update_account(args: argparse.Namespace) -> None:
+    store, client, account, device, state, _ = build_client(args)
+    if args.mode:
+        account.mode = args.mode
+    if args.interval:
+        account.interval_seconds = int(args.interval)
+    if args.auth_type:
+        account.auth_type = args.auth_type
+    save_all(store, args.account_id, account, device, client.state)
+    out(True, {"mode": account.mode, "interval_seconds": account.interval_seconds, "auth_type": account.auth_type})
+
+
+def cmd_logout(args: argparse.Namespace) -> None:
+    store, client, account, device, state, _ = build_client(args)
+    try:
+        stop_desktop_session(args.account_id)
+    except Exception:
+        pass
+    try:
+        if client.state.last_connect_id:
+            from ydcloudpc.builders import connect_item, session_status_payload, UPDATE_SESSION_STATUS_PATH
+            client.transport.post(
+                UPDATE_SESSION_STATUS_PATH,
+                session_status_payload(
+                    connect_status_items=[connect_item(client.state.last_connect_id, False)],
+                    login_status="0",
+                    login_uid=client.state.server_login_uid,
+                    state=client.state,
+                ),
+            )
+    except Exception:
+        pass
+    client.state.access_token = None
+    client.state.access_ticket = None
+    client.state.last_connect_id = None
+    client.state.server_login_uid = None
+    save_all(store, args.account_id, account, device, client.state)
+    out(True, {"logged_out": True})
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--runtime", required=True)
+    parser.add_argument("--secrets", required=True)
+    parser.add_argument("--log-dir", default="")
+    parser.add_argument("--timeout", default="25")
+    sub = parser.add_subparsers(dest="cmd", required=True)
+
+    p = sub.add_parser("init-account")
+    p.add_argument("account_id")
+    p.add_argument("username")
+    p.add_argument("--auth-type", default="password")
+    p.add_argument("--mode", default="periodic")
+    p.add_argument("--interval", default="30")
+    p.add_argument("--machine-id", default="")
+    p.add_argument("--machine-name", default="")
+    p.add_argument("--instance-id", default="")
+    p.add_argument("--resource-pool-uid", default="")
+    p.add_argument("--device-uid", default="")
+    p.add_argument("--device-name", default="")
+    p.add_argument("--mac-address", default="")
+
+    p = sub.add_parser("password-login")
+    p.add_argument("account_id")
+    p.add_argument("--password", default="")
+
+    p = sub.add_parser("send-sms")
+    p.add_argument("account_id")
+    p.add_argument("--code-type", default="login")
+    p.add_argument("--mobile", default=None)
+
+    p = sub.add_parser("sms-login")
+    p.add_argument("account_id")
+    p.add_argument("--code", required=True)
+    p.add_argument("--mobile", default=None)
+
+    p = sub.add_parser("trust-device")
+    p.add_argument("account_id")
+    p.add_argument("--code", required=True)
+    p.add_argument("--mobile", default=None)
+
+    p = sub.add_parser("two-factor")
+    p.add_argument("account_id")
+    p.add_argument("--code", required=True)
+    p.add_argument("--password", default="")
+    p.add_argument("--mobile", default=None)
+
+    p = sub.add_parser("discover")
+    p.add_argument("account_id")
+    p.add_argument("--save-first", action="store_true")
+
+    p = sub.add_parser("select-machine")
+    p.add_argument("account_id")
+    p.add_argument("--machine-id", default="")
+    p.add_argument("--machine-name", default="")
+    p.add_argument("--instance-id", default="")
+    p.add_argument("--resource-pool-uid", default="")
+
+    p = sub.add_parser("operate")
+    p.add_argument("account_id")
+    p.add_argument("--operate", required=True)
+
+    p = sub.add_parser("status")
+    p.add_argument("account_id")
+
+    p = sub.add_parser("ensure-connected")
+    p.add_argument("account_id")
+
+    p = sub.add_parser("stop-session")
+    p.add_argument("account_id")
+
+    p = sub.add_parser("keepalive-tick")
+    p.add_argument("account_id")
+
+    p = sub.add_parser("update-account")
+    p.add_argument("account_id")
+    p.add_argument("--mode", default="")
+    p.add_argument("--interval", default="")
+    p.add_argument("--auth-type", default="")
+
+    p = sub.add_parser("logout")
+    p.add_argument("account_id")
+
+    args = parser.parse_args()
+    try:
+        {
+            "init-account": cmd_init_account,
+            "password-login": cmd_password_login,
+            "send-sms": cmd_send_sms,
+            "sms-login": cmd_sms_login,
+            "trust-device": cmd_trust_device,
+            "two-factor": cmd_two_factor,
+            "discover": cmd_discover,
+            "select-machine": cmd_select_machine,
+            "operate": cmd_operate,
+            "status": cmd_status,
+            "ensure-connected": cmd_ensure_connected,
+            "stop-session": cmd_stop_session,
+            "keepalive-tick": cmd_keepalive_tick,
+            "update-account": cmd_update_account,
+            "logout": cmd_logout,
+        }[args.cmd](args)
+        return 0
+    except Exception as exc:
+        out(False, {"trace": traceback.format_exc()}, str(exc))
+        return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

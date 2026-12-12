@@ -1,0 +1,200 @@
+from __future__ import annotations
+
+import time
+import uuid
+import json
+from dataclasses import dataclass
+from typing import Any, Callable, Protocol
+
+from .builders import (
+    MACHINE_CONNECT_PATH,
+    RECORD_DEVICE_INFO_PATH,
+    UPDATE_SESSION_STATUS_PATH,
+    connect_item,
+    machine_connect_payload,
+    record_device_info_payload,
+    session_status_payload,
+)
+from .models import AccountConfig, DeviceProfile, SessionState
+from .redaction import redact
+
+
+class Transport(Protocol):
+    def post(self, path: str, data: dict): ...
+
+
+@dataclass
+class RunnerResult:
+    connected: bool
+    connect_id: str | None
+    preconnect: Any | None = None
+
+
+class RunnerProtocolError(RuntimeError):
+    def __init__(self, message: str, response: Any | None = None):
+        super().__init__(message)
+        self.response = response
+
+
+class CloudPcRunner:
+    def __init__(
+        self,
+        transport: Transport,
+        account: AccountConfig,
+        state: SessionState,
+        device: DeviceProfile | None = None,
+        *,
+        pre_connect: Callable[[], Any] | None = None,
+        require_connect_id: bool = True,
+    ):
+        self.transport = transport
+        self.account = account
+        self.state = state
+        self.device = device
+        self.pre_connect = pre_connect
+        self.require_connect_id = require_connect_id
+        self.last_preconnect: Any | None = None
+
+    def connect_once(self) -> RunnerResult:
+        # APK generates a fresh Uuid.v4 for every recordMachineConnectInfo call.
+        self.state.client_connect_id = str(uuid.uuid4())
+        if self.device is not None:
+            record_resp = self.transport.post(RECORD_DEVICE_INFO_PATH, record_device_info_payload(self.state, self.device)).response
+            login_uid = _find_nested_value(record_resp, "loginUid")
+            if login_uid not in (None, ""):
+                self.state.server_login_uid = str(login_uid)
+            self.transport.post(
+                UPDATE_SESSION_STATUS_PATH,
+                session_status_payload(
+                    connect_status_items=[],
+                    login_status="1",
+                    login_uid=self.state.server_login_uid,
+                    state=self.state,
+                ),
+            )
+        self.last_preconnect = self.pre_connect() if self.pre_connect else None
+        req = machine_connect_payload(
+            machine_id=self.account.machine_id or "",
+            machine_name=self.account.machine_name or "",
+            status="success",
+            state=self.state,
+            device=self.device,
+        )
+        resp = self.transport.post(MACHINE_CONNECT_PATH, req).response
+        body = _response_body(resp)
+        connect_id = (((body or {}).get("data") or {}).get("connectId") if isinstance(body, dict) else None)
+        if not connect_id and isinstance(body, dict):
+            connect_id = ((body.get("body") or {}).get("connectId") if isinstance(body.get("body"), dict) else body.get("connectId"))
+        self.state.last_connect_id = connect_id
+        if self.require_connect_id and not connect_id:
+            msg = _response_message(resp) or "machineConnect 未返回 connectId"
+            raise RunnerProtocolError(msg, resp)
+        return RunnerResult(connected=bool(connect_id), connect_id=connect_id, preconnect=self.last_preconnect)
+
+    def disconnect_once(self) -> None:
+        if not self.state.last_connect_id:
+            return
+        req = session_status_payload(
+            connect_status_items=[connect_item(self.state.last_connect_id, False)],
+            login_status="1",
+            login_uid=self.state.server_login_uid,
+            state=self.state,
+        )
+        self.transport.post(UPDATE_SESSION_STATUS_PATH, req)
+        self.state.last_connect_id = None
+
+    def periodic(self, loops: int = 1) -> None:
+        i = 0
+        while loops == 0 or i < loops:
+            try:
+                self.connect_once()
+                self.disconnect_once()
+            finally:
+                i += 1
+            if loops == 0 or i < loops:
+                time.sleep(max(1, self.account.interval_seconds))
+
+    def persistent(self, loops: int = 1) -> None:
+        i = 0
+        while loops == 0 or i < loops:
+            wait_before_next = True
+            try:
+                if self.state.last_connect_id:
+                    # 已有活动连接时不重新 machineConnect，只按配置间隔上报保活。
+                    req = session_status_payload(
+                        connect_status_items=[connect_item(self.state.last_connect_id, True)],
+                        login_status="1",
+                        login_uid=self.state.server_login_uid,
+                        state=self.state,
+                    )
+                    self.transport.post(UPDATE_SESSION_STATUS_PATH, req)
+                else:
+                    result = self.connect_once()
+                    if result.connected:
+                        req = session_status_payload(
+                            connect_status_items=[connect_item(result.connect_id or "", True)],
+                            login_status="1",
+                            login_uid=self.state.server_login_uid,
+                            state=self.state,
+                        )
+                        self.transport.post(UPDATE_SESSION_STATUS_PATH, req)
+            except Exception:
+                # 持续连接模式：异常视为断开，清空连接态并立即进入下一轮重连，
+                # 不等待周期模式的 interval。异常细节保留在 transport/CSAP 日志。
+                self.state.last_connect_id = None
+                self.state.client_connect_id = None
+                wait_before_next = False
+            finally:
+                i += 1
+            if loops == 0 or i < loops:
+                if wait_before_next:
+                    time.sleep(max(1, self.account.interval_seconds))
+
+
+def _response_body(resp):
+    if isinstance(resp, str):
+        try:
+            return json.loads(resp)
+        except Exception:
+            return resp
+    if isinstance(resp, dict):
+        for key in ("body", "data", "result"):
+            if key in resp:
+                val = resp[key]
+                if isinstance(val, str):
+                    try:
+                        return json.loads(val)
+                    except Exception:
+                        return val
+                return val
+    return resp
+
+
+def _find_nested_value(obj: Any, key: str) -> Any:
+    if isinstance(obj, str):
+        try:
+            return _find_nested_value(json.loads(obj), key)
+        except Exception:
+            return None
+    if isinstance(obj, dict):
+        if key in obj:
+            return obj[key]
+        for v in obj.values():
+            found = _find_nested_value(v, key)
+            if found not in (None, ""):
+                return found
+    elif isinstance(obj, list):
+        for v in obj:
+            found = _find_nested_value(v, key)
+            if found not in (None, ""):
+                return found
+    return None
+
+
+def _response_message(resp: Any) -> str:
+    if isinstance(resp, dict):
+        raw = str(resp.get("errorMessage") or resp.get("message") or resp.get("msg") or "")
+        # CEM may append the full request DTO to errorMessage; keep only the human reason.
+        raw = raw.split("MachineConnectReqDto", 1)[0].strip()
+        return str(redact(raw))
+    return ""

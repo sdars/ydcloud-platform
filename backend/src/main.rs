@@ -1,0 +1,1457 @@
+mod db;
+mod protocol;
+
+use axum::{
+    extract::{Path, Query, State},
+    http::{header, HeaderMap, HeaderValue, StatusCode},
+    response::{IntoResponse, Response},
+    routing::{get, post},
+    Json, Router,
+};
+use anyhow::Context;
+use chrono::Utc;
+use db::{CloudAccount, Db, Tenant};
+use protocol::ProtocolBridge;
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use std::{
+    collections::HashMap,
+    env,
+    net::SocketAddr,
+    path::PathBuf,
+    sync::Arc,
+    time::Duration,
+};
+use tokio::sync::Mutex;
+use tower_http::{
+    cors::{Any, CorsLayer},
+    services::ServeDir,
+    trace::TraceLayer,
+};
+use tracing::{error, info, warn};
+
+#[derive(Clone)]
+struct AppState {
+    db: Db,
+    bridge: ProtocolBridge,
+    admin_username: String,
+    index_path: PathBuf,
+    tick_lock: Arc<Mutex<()>>,
+    operation_lock: Arc<Mutex<()>>,
+}
+
+#[derive(Serialize)]
+struct ApiOk<T: Serialize> {
+    ok: bool,
+    data: T,
+    message: String,
+}
+
+fn ok<T: Serialize>(data: T) -> Json<ApiOk<T>> {
+    Json(ApiOk {
+        ok: true,
+        data,
+        message: String::new(),
+    })
+}
+
+fn ok_msg<T: Serialize>(data: T, message: impl Into<String>) -> Json<ApiOk<T>> {
+    Json(ApiOk {
+        ok: true,
+        data,
+        message: message.into(),
+    })
+}
+
+fn err(status: StatusCode, message: impl Into<String>) -> Response {
+    let body = json!({"ok": false, "data": null, "message": message.into()});
+    (status, Json(body)).into_response()
+}
+
+fn get_token(headers: &HeaderMap) -> Option<String> {
+    if let Some(v) = headers.get("x-session-token").and_then(|v| v.to_str().ok()) {
+        if !v.is_empty() {
+            return Some(v.to_string());
+        }
+    }
+    if let Some(v) = headers.get(header::AUTHORIZATION).and_then(|v| v.to_str().ok()) {
+        if let Some(rest) = v.strip_prefix("Bearer ") {
+            if !rest.is_empty() {
+                return Some(rest.to_string());
+            }
+        }
+    }
+    if let Some(cookie) = headers.get(header::COOKIE).and_then(|v| v.to_str().ok()) {
+        for part in cookie.split(';') {
+            let part = part.trim();
+            if let Some(v) = part.strip_prefix("yd_session=") {
+                if !v.is_empty() {
+                    return Some(v.to_string());
+                }
+            }
+        }
+    }
+    None
+}
+
+async fn current_user(state: &AppState, headers: &HeaderMap) -> Result<Tenant, Response> {
+    let token = get_token(headers).ok_or_else(|| err(StatusCode::UNAUTHORIZED, "未登录"))?;
+    state
+        .db
+        .get_session_tenant(&token)
+        .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+        .ok_or_else(|| err(StatusCode::UNAUTHORIZED, "会话已失效"))
+}
+
+fn ensure_account_access(user: &Tenant, account: &CloudAccount) -> Result<(), Response> {
+    if user.role == "admin" || account.tenant_id == user.id {
+        Ok(())
+    } else {
+        Err(err(StatusCode::FORBIDDEN, "无权访问该账号"))
+    }
+}
+
+#[derive(Deserialize)]
+struct LoginReq {
+    username: String,
+    password: String,
+    remember: Option<bool>,
+}
+
+#[derive(Deserialize)]
+struct RegisterReq {
+    username: String,
+    password: String,
+    display_name: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct CreateAccountReq {
+    label: String,
+    username: String,
+    auth_type: Option<String>,
+    mode: Option<String>,
+    interval_seconds: Option<i64>,
+    password: Option<String>,
+    auto_login: Option<bool>,
+}
+
+#[derive(Deserialize)]
+struct UpdateAccountReq {
+    label: Option<String>,
+    mode: Option<String>,
+    interval_seconds: Option<i64>,
+    enabled: Option<bool>,
+    password: Option<String>,
+    machine_id: Option<String>,
+    machine_name: Option<String>,
+    instance_id: Option<String>,
+    resource_pool_uid: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct PasswordLoginReq {
+    password: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct SmsReq {
+    code_type: Option<String>,
+    mobile: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct SmsLoginReq {
+    code: String,
+    mobile: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct TrustReq {
+    code: String,
+    mobile: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct TwoFactorReq {
+    code: String,
+    password: Option<String>,
+    mobile: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct SelectMachineReq {
+    machine_id: String,
+    machine_name: Option<String>,
+    instance_id: Option<String>,
+    resource_pool_uid: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct OperateReq {
+    operate: String,
+}
+
+#[derive(Deserialize)]
+struct LogsQuery {
+    account_id: Option<String>,
+    limit: Option<i64>,
+}
+
+#[derive(Deserialize)]
+struct TenantStatusReq {
+    status: String,
+}
+
+async fn health() -> impl IntoResponse {
+    ok(json!({"service": "ydcloud-platform", "time": Utc::now().to_rfc3339()}))
+}
+
+async fn api_not_found() -> Response {
+    err(StatusCode::NOT_FOUND, "接口不存在")
+}
+
+async fn spa_index(State(state): State<AppState>) -> Response {
+    match tokio::fs::read(&state.index_path).await {
+        Ok(body) => (
+            [(header::CONTENT_TYPE, "text/html; charset=utf-8")],
+            body,
+        )
+            .into_response(),
+        Err(error) => err(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("前端入口读取失败: {error}"),
+        ),
+    }
+}
+
+async fn api_register(State(state): State<AppState>, Json(req): Json<RegisterReq>) -> Response {
+    if req.username.trim().len() < 3 || req.password.len() < 6 {
+        return err(StatusCode::BAD_REQUEST, "用户名至少3位，密码至少6位");
+    }
+    if req.username.trim() == state.admin_username {
+        return err(StatusCode::BAD_REQUEST, "该用户名不可注册");
+    }
+    let display = req
+        .display_name
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| req.username.clone());
+    match state.db.register_tenant(req.username.trim(), &req.password, display.trim()) {
+        Ok(tenant) => ok(tenant).into_response(),
+        Err(e) => {
+            let msg = e.to_string();
+            if msg.contains("UNIQUE") {
+                err(StatusCode::CONFLICT, "用户名已存在")
+            } else {
+                err(StatusCode::INTERNAL_SERVER_ERROR, msg)
+            }
+        }
+    }
+}
+
+async fn api_login(State(state): State<AppState>, Json(req): Json<LoginReq>) -> Response {
+    match state.db.authenticate(req.username.trim(), &req.password) {
+        Ok(Some(tenant)) => {
+            let days = if req.remember.unwrap_or(true) { 30 } else { 1 };
+            match state.db.create_session(&tenant.id, days) {
+                Ok(token) => {
+                    let body = json!({
+                        "ok": true,
+                        "data": {"token": token.clone(), "tenant": tenant},
+                        "message": "登录成功"
+                    });
+                    let mut res = (StatusCode::OK, Json(body)).into_response();
+                    if let Ok(v) = HeaderValue::from_str(&format!(
+                        "yd_session={}; Path=/; HttpOnly; SameSite=Lax; Max-Age={}",
+                        token,
+                        days * 86400
+                    )) {
+                        res.headers_mut().insert(header::SET_COOKIE, v);
+                    }
+                    res
+                }
+                Err(e) => err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+            }
+        }
+        Ok(None) => err(StatusCode::UNAUTHORIZED, "用户名或密码错误"),
+        Err(e) => err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    }
+}
+
+async fn api_logout(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    if let Some(token) = get_token(&headers) {
+        let _ = state.db.delete_session(&token);
+    }
+    let mut res = ok(json!({"logged_out": true})).into_response();
+    if let Ok(v) = HeaderValue::from_str("yd_session=; Path=/; Max-Age=0") {
+        res.headers_mut().insert(header::SET_COOKIE, v);
+    }
+    res
+}
+
+async fn api_me(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    match current_user(&state, &headers).await {
+        Ok(u) => ok(u).into_response(),
+        Err(e) => e,
+    }
+}
+
+async fn api_dashboard(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    let user = match current_user(&state, &headers).await {
+        Ok(u) => u,
+        Err(e) => return e,
+    };
+    let tenant_filter = if user.role == "admin" { None } else { Some(user.id.as_str()) };
+    match state.db.dashboard_stats(tenant_filter) {
+        Ok(stats) => {
+            let accounts = state.db.list_cloud_accounts(tenant_filter).unwrap_or_default();
+            let logs = state
+                .db
+                .list_job_logs(tenant_filter, None, 20)
+                .unwrap_or_default();
+            ok(json!({
+                "stats": stats,
+                "accounts": accounts,
+                "recent_logs": logs,
+                "role": user.role,
+            }))
+            .into_response()
+        }
+        Err(e) => err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    }
+}
+
+async fn api_list_accounts(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    let user = match current_user(&state, &headers).await {
+        Ok(u) => u,
+        Err(e) => return e,
+    };
+    let tenant_filter = if user.role == "admin" { None } else { Some(user.id.as_str()) };
+    match state.db.list_cloud_accounts(tenant_filter) {
+        Ok(list) => ok(list).into_response(),
+        Err(e) => err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    }
+}
+
+async fn ensure_runtime_initialized(state: &AppState, account: &CloudAccount) -> Result<(), String> {
+    let runtime = state.db.account_runtime_dir(&account.id);
+    let marker = runtime.join("accounts").join(format!("{}.json", account.id));
+    if marker.exists() {
+        // still sync mode/interval
+        let _ = state
+            .bridge
+            .update_account(&runtime, &account.id, &account.mode, account.interval_seconds)
+            .await;
+        return Ok(());
+    }
+    let res = state
+        .bridge
+        .init_account(
+            &runtime,
+            &account.id,
+            &account.username,
+            &account.auth_type,
+            &account.mode,
+            account.interval_seconds,
+            account.machine_id.as_deref(),
+            account.machine_name.as_deref(),
+            account.instance_id.as_deref(),
+            account.resource_pool_uid.as_deref(),
+        )
+        .await
+        .map_err(|e| e.to_string())?;
+    if !res.ok {
+        return Err(res.message);
+    }
+    Ok(())
+}
+
+async fn api_create_account(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<CreateAccountReq>,
+) -> Response {
+    let user = match current_user(&state, &headers).await {
+        Ok(u) => u,
+        Err(e) => return e,
+    };
+    if req.label.trim().is_empty() || req.username.trim().is_empty() {
+        return err(StatusCode::BAD_REQUEST, "名称与账号不能为空");
+    }
+    let auth_type = req.auth_type.unwrap_or_else(|| "password".into());
+    let mode = req.mode.unwrap_or_else(|| "periodic".into());
+    let interval = req.interval_seconds.unwrap_or(30).max(5);
+    let account = match state.db.create_cloud_account(
+        &user.id,
+        req.label.trim(),
+        req.username.trim(),
+        &auth_type,
+        &mode,
+        interval,
+        req.password.as_deref(),
+    ) {
+        Ok(a) => a,
+        Err(e) => return err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    };
+
+    if let Err(e) = ensure_runtime_initialized(&state, &account).await {
+        let _ = state.db.add_job_log(&user.id, &account.id, "init", false, &e, json!({}));
+        return err(StatusCode::BAD_GATEWAY, format!("初始化协议运行时失败: {}", e));
+    }
+
+    let mut account = account;
+    if req.auto_login.unwrap_or(false) && auth_type == "password" {
+        if let Some(pw) = req.password.clone() {
+            match login_password_flow(&state, &account, &pw).await {
+                Ok(a) => account = a,
+                Err(e) => {
+                    let _ = state.db.add_job_log(&user.id, &account.id, "password_login", false, &e, json!({}));
+                }
+            }
+        }
+    }
+
+    let _ = state.db.add_job_log(&user.id, &account.id, "create", true, "账号已创建", json!({}));
+    ok(account).into_response()
+}
+
+async fn login_password_flow(state: &AppState, account: &CloudAccount, password: &str) -> Result<CloudAccount, String> {
+    ensure_runtime_initialized(state, account).await?;
+    let runtime = state.db.account_runtime_dir(&account.id);
+    let res = state
+        .bridge
+        .password_login_direct(&runtime, &account.id, password)
+        .await
+        .map_err(|e| e.to_string())?;
+    let need_sms = res.data.get("need_sms").and_then(|v| v.as_bool()).unwrap_or(false);
+    let need_trust = res.data.get("need_trust").and_then(|v| v.as_bool()).unwrap_or(false);
+    let status = if res.ok {
+        "logged_in"
+    } else if need_trust {
+        "need_trust"
+    } else if need_sms {
+        "need_sms"
+    } else {
+        "login_failed"
+    };
+    let now_s = Utc::now().to_rfc3339();
+    let updated = state
+        .db
+        .update_cloud_account(
+            &account.id,
+            None,
+            None,
+            None,
+            None,
+            Some(password),
+            None,
+            None,
+            None,
+            None,
+            Some(status),
+            Some(if res.ok { None } else { Some(res.message.as_str()) }),
+            Some(if res.ok { Some(now_s.as_str()) } else { None }),
+            Some(Some(now_s.as_str())),
+            None,
+        )
+        .map_err(|e| e.to_string())?;
+    let _ = state.db.add_job_log(
+        &account.tenant_id,
+        &account.id,
+        "password_login",
+        res.ok,
+        if res.message.is_empty() { status } else { &res.message },
+        res.data.clone(),
+    );
+    if need_trust {
+        // 自动发送信任设备验证码，便于控制台继续 trust-device 流程
+        if let Ok(sms) = state.bridge.send_sms(&runtime, &account.id, "trust", Some(&account.username)).await {
+            let _ = state.db.add_job_log(
+                &account.tenant_id,
+                &account.id,
+                "auto_send_trust_sms",
+                sms.ok,
+                if sms.message.is_empty() { "trust sms" } else { &sms.message },
+                sms.data.clone(),
+            );
+        }
+    }
+    if res.ok {
+        // auto discover machines
+        if let Ok(d) = state.bridge.discover(&runtime, &account.id, true).await {
+            if d.ok {
+                if let Some(sel) = d.data.get("selected") {
+                    let now2 = Utc::now().to_rfc3339();
+                    let _ = state.db.update_cloud_account(
+                        &account.id,
+                        None,
+                        None,
+                        None,
+                        None,
+                        None,
+                        sel.get("machine_id").and_then(|v| v.as_str()),
+                        sel.get("machine_name").and_then(|v| v.as_str()),
+                        sel.get("instance_id").and_then(|v| v.as_str()),
+                        sel.get("resource_pool_uid").and_then(|v| v.as_str()),
+                        Some("ready"),
+                        Some(None),
+                        Some(Some(now2.as_str())),
+                        None,
+                        None,
+                    );
+                }
+            }
+        }
+        return state
+            .db
+            .get_cloud_account(&account.id)
+            .map_err(|e| e.to_string())?
+            .ok_or_else(|| "account missing".into());
+    }
+    Ok(updated)
+}
+
+async fn api_get_account(State(state): State<AppState>, headers: HeaderMap, Path(id): Path<String>) -> Response {
+    let user = match current_user(&state, &headers).await {
+        Ok(u) => u,
+        Err(e) => return e,
+    };
+    let account = match state.db.get_cloud_account(&id) {
+        Ok(Some(a)) => a,
+        Ok(None) => return err(StatusCode::NOT_FOUND, "账号不存在"),
+        Err(e) => return err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    };
+    if let Err(e) = ensure_account_access(&user, &account) {
+        return e;
+    }
+    let runtime = state.db.account_runtime_dir(&id);
+    let proto = state.bridge.status(&runtime, &id).await.ok();
+    ok(json!({
+        "account": account,
+        "protocol": proto.map(|p| json!({"ok": p.ok, "data": p.data, "message": p.message})),
+    }))
+    .into_response()
+}
+
+async fn api_update_account(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Json(req): Json<UpdateAccountReq>,
+) -> Response {
+    let user = match current_user(&state, &headers).await {
+        Ok(u) => u,
+        Err(e) => return e,
+    };
+    let account = match state.db.get_cloud_account(&id) {
+        Ok(Some(a)) => a,
+        Ok(None) => return err(StatusCode::NOT_FOUND, "账号不存在"),
+        Err(e) => return err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    };
+    if let Err(e) = ensure_account_access(&user, &account) {
+        return e;
+    }
+    let updated = match state.db.update_cloud_account(
+        &id,
+        req.label.as_deref(),
+        req.mode.as_deref(),
+        req.interval_seconds,
+        req.enabled,
+        req.password.as_deref(),
+        req.machine_id.as_deref(),
+        req.machine_name.as_deref(),
+        req.instance_id.as_deref(),
+        req.resource_pool_uid.as_deref(),
+        None,
+        None,
+        None,
+        None,
+        None,
+    ) {
+        Ok(a) => a,
+        Err(e) => return err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    };
+    if let Err(e) = ensure_runtime_initialized(&state, &updated).await {
+        return err(StatusCode::BAD_GATEWAY, e);
+    }
+    let runtime = state.db.account_runtime_dir(&id);
+    let _ = state
+        .bridge
+        .update_account(&runtime, &id, &updated.mode, updated.interval_seconds)
+        .await;
+    if updated.machine_id.is_some() {
+        let _ = state
+            .bridge
+            .select_machine(
+                &runtime,
+                &id,
+                updated.machine_id.as_deref().unwrap_or(""),
+                updated.machine_name.as_deref().unwrap_or(""),
+                updated.instance_id.as_deref().unwrap_or(""),
+                updated.resource_pool_uid.as_deref().unwrap_or(""),
+            )
+            .await;
+    }
+    ok(updated).into_response()
+}
+
+async fn api_delete_account(State(state): State<AppState>, headers: HeaderMap, Path(id): Path<String>) -> Response {
+    let user = match current_user(&state, &headers).await {
+        Ok(u) => u,
+        Err(e) => return e,
+    };
+    let account = match state.db.get_cloud_account(&id) {
+        Ok(Some(a)) => a,
+        Ok(None) => return err(StatusCode::NOT_FOUND, "账号不存在"),
+        Err(e) => return err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    };
+    if let Err(e) = ensure_account_access(&user, &account) {
+        return e;
+    }
+    let runtime = state.db.account_runtime_dir(&id);
+    let _ = state.bridge.logout(&runtime, &id).await;
+    let _ = state.db.delete_cloud_account(&id);
+    let _ = std::fs::remove_dir_all(runtime);
+    ok(json!({"deleted": true})).into_response()
+}
+
+async fn api_password_login(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Json(req): Json<PasswordLoginReq>,
+) -> Response {
+    let user = match current_user(&state, &headers).await {
+        Ok(u) => u,
+        Err(e) => return e,
+    };
+    let account = match state.db.get_cloud_account(&id) {
+        Ok(Some(a)) => a,
+        Ok(None) => return err(StatusCode::NOT_FOUND, "账号不存在"),
+        Err(e) => return err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    };
+    if let Err(e) = ensure_account_access(&user, &account) {
+        return e;
+    }
+    let password = match req.password.or_else(|| state.db.get_account_password(&id).ok().flatten()) {
+        Some(p) if !p.is_empty() => p,
+        _ => return err(StatusCode::BAD_REQUEST, "缺少密码"),
+    };
+    match login_password_flow(&state, &account, &password).await {
+        Ok(a) => ok(a).into_response(),
+        Err(e) => err(StatusCode::BAD_GATEWAY, e),
+    }
+}
+
+async fn api_send_sms(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Json(req): Json<SmsReq>,
+) -> Response {
+    let user = match current_user(&state, &headers).await {
+        Ok(u) => u,
+        Err(e) => return e,
+    };
+    let account = match state.db.get_cloud_account(&id) {
+        Ok(Some(a)) => a,
+        Ok(None) => return err(StatusCode::NOT_FOUND, "账号不存在"),
+        Err(e) => return err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    };
+    if let Err(e) = ensure_account_access(&user, &account) {
+        return e;
+    }
+    if let Err(e) = ensure_runtime_initialized(&state, &account).await {
+        return err(StatusCode::BAD_GATEWAY, e);
+    }
+    let runtime = state.db.account_runtime_dir(&id);
+    let code_type = req.code_type.unwrap_or_else(|| "login".into());
+    match state
+        .bridge
+        .send_sms(&runtime, &id, &code_type, req.mobile.as_deref())
+        .await
+    {
+        Ok(res) => {
+            let _ = state.db.add_job_log(
+                &account.tenant_id,
+                &id,
+                "send_sms",
+                res.ok,
+                if res.message.is_empty() { "ok" } else { &res.message },
+                res.data.clone(),
+            );
+            if res.ok {
+                ok_msg(res.data, "验证码已发送").into_response()
+            } else {
+                err(StatusCode::BAD_GATEWAY, res.message)
+            }
+        }
+        Err(e) => err(StatusCode::BAD_GATEWAY, e.to_string()),
+    }
+}
+
+async fn api_sms_login(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Json(req): Json<SmsLoginReq>,
+) -> Response {
+    let user = match current_user(&state, &headers).await {
+        Ok(u) => u,
+        Err(e) => return e,
+    };
+    let account = match state.db.get_cloud_account(&id) {
+        Ok(Some(a)) => a,
+        Ok(None) => return err(StatusCode::NOT_FOUND, "账号不存在"),
+        Err(e) => return err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    };
+    if let Err(e) = ensure_account_access(&user, &account) {
+        return e;
+    }
+    if let Err(e) = ensure_runtime_initialized(&state, &account).await {
+        return err(StatusCode::BAD_GATEWAY, e);
+    }
+    let runtime = state.db.account_runtime_dir(&id);
+    match state
+        .bridge
+        .sms_login(&runtime, &id, &req.code, req.mobile.as_deref())
+        .await
+    {
+        Ok(res) => {
+            let status = if res.ok { "logged_in" } else { "login_failed" };
+            let now_s = Utc::now().to_rfc3339();
+            let _ = state.db.update_cloud_account(
+                &id,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                Some(status),
+                Some(if res.ok { None } else { Some(res.message.as_str()) }),
+                Some(if res.ok { Some(now_s.as_str()) } else { None }),
+                Some(Some(now_s.as_str())),
+                None,
+            );
+            if res.ok {
+                let _ = state.bridge.discover(&runtime, &id, true).await;
+            }
+            let _ = state.db.add_job_log(&account.tenant_id, &id, "sms_login", res.ok, &res.message, res.data.clone());
+            match state.db.get_cloud_account(&id) {
+                Ok(Some(a)) if res.ok => ok(a).into_response(),
+                _ if res.ok => ok(res.data).into_response(),
+                _ => err(StatusCode::BAD_GATEWAY, res.message),
+            }
+        }
+        Err(e) => err(StatusCode::BAD_GATEWAY, e.to_string()),
+    }
+}
+
+async fn api_trust_device(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Json(req): Json<TrustReq>,
+) -> Response {
+    let user = match current_user(&state, &headers).await {
+        Ok(u) => u,
+        Err(e) => return e,
+    };
+    let account = match state.db.get_cloud_account(&id) {
+        Ok(Some(a)) => a,
+        Ok(None) => return err(StatusCode::NOT_FOUND, "账号不存在"),
+        Err(e) => return err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    };
+    if let Err(e) = ensure_account_access(&user, &account) {
+        return e;
+    }
+    let runtime = state.db.account_runtime_dir(&id);
+    match state
+        .bridge
+        .trust_device(&runtime, &id, &req.code, req.mobile.as_deref())
+        .await
+    {
+        Ok(res) => {
+            let has_token = res.data.get("has_token").and_then(|v| v.as_bool()).unwrap_or(res.ok);
+            let status = if has_token { "logged_in" } else if res.ok { "trusted_no_token" } else { "need_trust" };
+            let now_s = Utc::now().to_rfc3339();
+            let _ = state.db.update_cloud_account(
+                &id,
+                None, None, None, None, None, None, None, None, None,
+                Some(status),
+                Some(if has_token { None } else { Some(res.message.as_str()) }),
+                Some(if has_token { Some(now_s.as_str()) } else { None }),
+                Some(Some(now_s.as_str())),
+                None,
+            );
+            if has_token {
+                if let Ok(d) = state.bridge.discover(&runtime, &id, true).await {
+                    if d.ok {
+                        if let Some(sel) = d.data.get("selected") {
+                            let _ = state.db.update_cloud_account(
+                                &id,
+                                None, None, None, None, None,
+                                sel.get("machine_id").and_then(|v| v.as_str()),
+                                sel.get("machine_name").and_then(|v| v.as_str()),
+                                sel.get("instance_id").and_then(|v| v.as_str()),
+                                sel.get("resource_pool_uid").and_then(|v| v.as_str()),
+                                Some("ready"),
+                                Some(None),
+                                Some(Some(now_s.as_str())),
+                                None,
+                                None,
+                            );
+                        }
+                    }
+                    let _ = state.db.add_job_log(&account.tenant_id, &id, "discover", d.ok, &d.message, d.data.clone());
+                }
+            }
+            let _ = state.db.add_job_log(&account.tenant_id, &id, "trust_device", has_token || res.ok, &res.message, res.data.clone());
+            if has_token || res.ok {
+                ok_msg(res.data, if has_token { "设备已信任并完成登录" } else { "设备已信任，待换取 token" }).into_response()
+            } else {
+                err(StatusCode::BAD_GATEWAY, res.message)
+            }
+        }
+        Err(e) => err(StatusCode::BAD_GATEWAY, e.to_string()),
+    }
+}
+
+async fn api_two_factor(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Json(req): Json<TwoFactorReq>,
+) -> Response {
+    let user = match current_user(&state, &headers).await {
+        Ok(u) => u,
+        Err(e) => return e,
+    };
+    let account = match state.db.get_cloud_account(&id) {
+        Ok(Some(a)) => a,
+        Ok(None) => return err(StatusCode::NOT_FOUND, "账号不存在"),
+        Err(e) => return err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    };
+    if let Err(e) = ensure_account_access(&user, &account) {
+        return e;
+    }
+    let password = match req.password.or_else(|| state.db.get_account_password(&id).ok().flatten()) {
+        Some(p) if !p.is_empty() => p,
+        _ => return err(StatusCode::BAD_REQUEST, "缺少密码"),
+    };
+    let runtime = state.db.account_runtime_dir(&id);
+    match state
+        .bridge
+        .two_factor(&runtime, &id, &req.code, &password, req.mobile.as_deref())
+        .await
+    {
+        Ok(res) => {
+            let status = if res.ok { "logged_in" } else { "need_sms" };
+            let now_s = Utc::now().to_rfc3339();
+            let _ = state.db.update_cloud_account(
+                &id,
+                None, None, None, None, None, None, None, None, None,
+                Some(status),
+                Some(if res.ok { None } else { Some(res.message.as_str()) }),
+                Some(if res.ok { Some(now_s.as_str()) } else { None }),
+                Some(Some(now_s.as_str())),
+                None,
+            );
+            let _ = state.db.add_job_log(&account.tenant_id, &id, "two_factor", res.ok, &res.message, res.data.clone());
+            if res.ok {
+                ok_msg(res.data, "双因子验证成功").into_response()
+            } else {
+                err(StatusCode::BAD_GATEWAY, res.message)
+            }
+        }
+        Err(e) => err(StatusCode::BAD_GATEWAY, e.to_string()),
+    }
+}
+
+async fn api_discover(State(state): State<AppState>, headers: HeaderMap, Path(id): Path<String>) -> Response {
+    let user = match current_user(&state, &headers).await {
+        Ok(u) => u,
+        Err(e) => return e,
+    };
+    let account = match state.db.get_cloud_account(&id) {
+        Ok(Some(a)) => a,
+        Ok(None) => return err(StatusCode::NOT_FOUND, "账号不存在"),
+        Err(e) => return err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    };
+    if let Err(e) = ensure_account_access(&user, &account) {
+        return e;
+    }
+    let runtime = state.db.account_runtime_dir(&id);
+    match state.bridge.discover(&runtime, &id, true).await {
+        Ok(res) => {
+            if res.ok {
+                if let Some(sel) = res.data.get("selected") {
+                    let _ = state.db.update_cloud_account(
+                        &id,
+                        None, None, None, None, None,
+                        sel.get("machine_id").and_then(|v| v.as_str()),
+                        sel.get("machine_name").and_then(|v| v.as_str()),
+                        sel.get("instance_id").and_then(|v| v.as_str()),
+                        sel.get("resource_pool_uid").and_then(|v| v.as_str()),
+                        Some("ready"),
+                        Some(None),
+                        None, None, None,
+                    );
+                }
+            }
+            let _ = state.db.add_job_log(&account.tenant_id, &id, "discover", res.ok, &res.message, res.data.clone());
+            if res.ok {
+                ok(res.data).into_response()
+            } else {
+                err(StatusCode::BAD_GATEWAY, res.message)
+            }
+        }
+        Err(e) => err(StatusCode::BAD_GATEWAY, e.to_string()),
+    }
+}
+
+async fn api_select_machine(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Json(req): Json<SelectMachineReq>,
+) -> Response {
+    let user = match current_user(&state, &headers).await {
+        Ok(u) => u,
+        Err(e) => return e,
+    };
+    let account = match state.db.get_cloud_account(&id) {
+        Ok(Some(a)) => a,
+        Ok(None) => return err(StatusCode::NOT_FOUND, "账号不存在"),
+        Err(e) => return err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    };
+    if let Err(e) = ensure_account_access(&user, &account) {
+        return e;
+    }
+    let runtime = state.db.account_runtime_dir(&id);
+    let machine_name = req.machine_name.unwrap_or_default();
+    let instance_id = req.instance_id.unwrap_or_default();
+    let pool = req.resource_pool_uid.unwrap_or_default();
+    match state
+        .bridge
+        .select_machine(&runtime, &id, &req.machine_id, &machine_name, &instance_id, &pool)
+        .await
+    {
+        Ok(res) => {
+            let _ = state.db.update_cloud_account(
+                &id,
+                None, None, None, None, None,
+                Some(req.machine_id.as_str()),
+                Some(machine_name.as_str()),
+                Some(instance_id.as_str()),
+                Some(pool.as_str()),
+                Some("ready"),
+                Some(None),
+                None, None, None,
+            );
+            ok(res.data).into_response()
+        }
+        Err(e) => err(StatusCode::BAD_GATEWAY, e.to_string()),
+    }
+}
+
+async fn api_operate(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Json(req): Json<OperateReq>,
+) -> Response {
+    let user = match current_user(&state, &headers).await {
+        Ok(u) => u,
+        Err(e) => return e,
+    };
+    let account = match state.db.get_cloud_account(&id) {
+        Ok(Some(a)) => a,
+        Ok(None) => return err(StatusCode::NOT_FOUND, "账号不存在"),
+        Err(e) => return err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    };
+    if let Err(e) = ensure_account_access(&user, &account) {
+        return e;
+    }
+    let runtime = state.db.account_runtime_dir(&id);
+    match state.bridge.operate(&runtime, &id, &req.operate).await {
+        Ok(res) => {
+            let _ = state.db.add_job_log(&account.tenant_id, &id, "operate", res.ok, &res.message, res.data.clone());
+            if res.ok {
+                ok(res.data).into_response()
+            } else {
+                err(StatusCode::BAD_GATEWAY, res.message)
+            }
+        }
+        Err(e) => err(StatusCode::BAD_GATEWAY, e.to_string()),
+    }
+}
+
+async fn api_connect_now(State(state): State<AppState>, headers: HeaderMap, Path(id): Path<String>) -> Response {
+    let user = match current_user(&state, &headers).await {
+        Ok(u) => u,
+        Err(e) => return e,
+    };
+    let account = match state.db.get_cloud_account(&id) {
+        Ok(Some(a)) => a,
+        Ok(None) => return err(StatusCode::NOT_FOUND, "账号不存在"),
+        Err(e) => return err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    };
+    if let Err(e) = ensure_account_access(&user, &account) {
+        return e;
+    }
+    match run_keepalive_once(&state, &account).await {
+        Ok(a) => ok(a).into_response(),
+        Err(e) => err(StatusCode::BAD_GATEWAY, e.message),
+    }
+}
+
+async fn api_enable(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Json(req): Json<Value>,
+) -> Response {
+    let user = match current_user(&state, &headers).await {
+        Ok(u) => u,
+        Err(e) => return e,
+    };
+    let account = match state.db.get_cloud_account(&id) {
+        Ok(Some(a)) => a,
+        Ok(None) => return err(StatusCode::NOT_FOUND, "账号不存在"),
+        Err(e) => return err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    };
+    if let Err(e) = ensure_account_access(&user, &account) {
+        return e;
+    }
+    let enabled = req.get("enabled").and_then(|v| v.as_bool()).unwrap_or(true);
+    match state.db.update_cloud_account(
+        &id,
+        None, None, None, Some(enabled), None, None, None, None, None,
+        Some(if enabled { "enabled" } else { "disabled" }),
+        Some(None),
+        None, None, None,
+    ) {
+        Ok(a) => ok(a).into_response(),
+        Err(e) => err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    }
+}
+
+async fn api_logs(State(state): State<AppState>, headers: HeaderMap, Query(q): Query<LogsQuery>) -> Response {
+    let user = match current_user(&state, &headers).await {
+        Ok(u) => u,
+        Err(e) => return e,
+    };
+    let tenant_filter = if user.role == "admin" { None } else { Some(user.id.as_str()) };
+    match state
+        .db
+        .list_job_logs(tenant_filter, q.account_id.as_deref(), q.limit.unwrap_or(100))
+    {
+        Ok(logs) => ok(logs).into_response(),
+        Err(e) => err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    }
+}
+
+async fn api_list_tenants(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    let user = match current_user(&state, &headers).await {
+        Ok(u) => u,
+        Err(e) => return e,
+    };
+    if user.role != "admin" {
+        return err(StatusCode::FORBIDDEN, "仅管理员可查看租户");
+    }
+    match state.db.list_tenants() {
+        Ok(list) => ok(list).into_response(),
+        Err(e) => err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    }
+}
+
+async fn api_set_tenant_status(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Json(req): Json<TenantStatusReq>,
+) -> Response {
+    let user = match current_user(&state, &headers).await {
+        Ok(u) => u,
+        Err(e) => return e,
+    };
+    if user.role != "admin" {
+        return err(StatusCode::FORBIDDEN, "仅管理员可操作");
+    }
+    if !matches!(req.status.as_str(), "active" | "disabled") {
+        return err(StatusCode::BAD_REQUEST, "status 仅支持 active/disabled");
+    }
+    match state.db.set_tenant_status(&id, &req.status) {
+        Ok(_) => ok(json!({"id": id, "status": req.status})).into_response(),
+        Err(e) => err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    }
+}
+
+#[derive(Debug)]
+struct KeepaliveFailure {
+    message: String,
+    retry_after: Option<i64>,
+}
+
+impl From<String> for KeepaliveFailure {
+    fn from(message: String) -> Self {
+        Self {
+            message,
+            retry_after: None,
+        }
+    }
+}
+
+async fn run_keepalive_once(
+    state: &AppState,
+    account: &CloudAccount,
+) -> Result<CloudAccount, KeepaliveFailure> {
+    // The scheduler and the manual connect-now endpoint can otherwise enter
+    // the holder lifecycle at the same time: both may observe a missing PID,
+    // both may spawn a holder, and one may stop the other mid-TLS handshake.
+    // Serialize all protocol lifecycle operations at the control-plane edge.
+    let _operation_guard = state.operation_lock.lock().await;
+    ensure_runtime_initialized(state, account).await?;
+    let runtime = state.db.account_runtime_dir(&account.id);
+    // 若仅有 ticket 或会话丢失，优先用协议 status/ticket 恢复；失败且有密码则自动重登
+    if let Ok(st) = state.bridge.status(&runtime, &account.id).await {
+        let has_token = st.data.get("state").and_then(|s| s.get("has_token")).and_then(|v| v.as_bool()).unwrap_or(false);
+        if !has_token {
+            if let Some(pw) = state.db.get_account_password(&account.id).ok().flatten() {
+                let _ = login_password_flow(state, account, &pw).await;
+            }
+        }
+    }
+    // ensure mode/interval synced
+    let _ = state
+        .bridge
+        .update_account(&runtime, &account.id, &account.mode, account.interval_seconds)
+        .await;
+    if let (Some(mid), _) = (account.machine_id.as_ref(), account.machine_name.as_ref()) {
+        if !mid.is_empty() {
+            let _ = state
+                .bridge
+                .select_machine(
+                    &runtime,
+                    &account.id,
+                    mid,
+                    account.machine_name.as_deref().unwrap_or(""),
+                    account.instance_id.as_deref().unwrap_or(""),
+                    account.resource_pool_uid.as_deref().unwrap_or(""),
+                )
+                .await;
+        }
+    }
+    let res = state
+        .bridge
+        .keepalive_tick(&runtime, &account.id)
+        .await
+        .map_err(|e| e.to_string())?;
+    let connect_id = res
+        .data
+        .get("connect_id")
+        .and_then(|v| v.as_str())
+        .map(|s| s.to_string());
+    let status = if res.ok {
+        match res.data.get("action").and_then(|v| v.as_str()).unwrap_or("") {
+            "heartbeat" => "online",
+            "connect" => "connected",
+            "connect_disconnect" => "periodic_ok",
+            _ => "ok",
+        }
+    } else {
+        "error"
+    };
+    let reason = res
+        .data
+        .pointer("/desktop_start/reason")
+        .and_then(|v| v.as_str())
+        .or_else(|| {
+            res.data
+                .pointer("/desktop/last_error")
+                .and_then(|v| v.as_str())
+        })
+        .map(str::trim)
+        .filter(|v| !v.is_empty());
+    let display_message = if res.ok {
+        res.message.clone()
+    } else if res.message == "desktop session not ready" {
+        match reason {
+            Some(reason) => format!("{}: {}", res.message, reason),
+            None => res.message.clone(),
+        }
+    } else {
+        res.message.clone()
+    };
+    // The protocol bridge persists a recovery deadline and returns a precise
+    // retry hint.  Honour it so a guest data-plane outage cannot cause a
+    // machineConnect/TLS churn every three seconds while waiting for a reboot.
+    let retry_after = res
+        .data
+        .get("retry_after")
+        .and_then(|v| v.as_i64())
+        .map(|v| v.clamp(3, 3600));
+    let now = Utc::now().to_rfc3339();
+    let updated = state
+        .db
+        .update_cloud_account(
+            &account.id,
+            None, None, None, None, None, None, None, None, None,
+            Some(status),
+            Some(if res.ok { None } else { Some(display_message.as_str()) }),
+            Some(if res.ok { Some(now.as_str()) } else { None }),
+            Some(Some(now.as_str())),
+            Some(connect_id.as_deref()),
+        )
+        .map_err(|e| e.to_string())?;
+    let _ = state.db.add_job_log(
+        &account.tenant_id,
+        &account.id,
+        "keepalive",
+        res.ok,
+        if display_message.is_empty() { status } else { &display_message },
+        res.data.clone(),
+    );
+    if res.ok {
+        Ok(updated)
+    } else {
+        Err(KeepaliveFailure {
+            message: if display_message.is_empty() {
+                status.to_string()
+            } else {
+                display_message
+            },
+            retry_after,
+        })
+    }
+}
+
+async fn scheduler_loop(state: AppState) {
+    let mut due: HashMap<String, i64> = HashMap::new();
+    let mut failures: HashMap<String, u32> = HashMap::new();
+    loop {
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        let _guard = state.tick_lock.lock().await;
+        let accounts = match state.db.list_cloud_accounts(None) {
+            Ok(a) => a,
+            Err(e) => {
+                error!("list accounts failed: {}", e);
+                continue;
+            }
+        };
+        let now = Utc::now().timestamp();
+        for account in accounts {
+            if !account.enabled {
+                due.remove(&account.id);
+                failures.remove(&account.id);
+                continue;
+            }
+            let interval = account.interval_seconds.max(5);
+            let next = due.get(&account.id).copied().unwrap_or(0);
+            if now < next {
+                continue;
+            }
+            info!("keepalive tick account={} mode={}", account.id, account.mode);
+            match run_keepalive_once(&state, &account).await {
+                Ok(_) => {
+                    failures.remove(&account.id);
+                    // Use completion time, not the timestamp captured before
+                    // the potentially slow holder/TLS handshake.  Otherwise a
+                    // long but successful tick would schedule the next one in
+                    // the past and cause an immediate duplicate run.
+                    due.insert(account.id.clone(), Utc::now().timestamp() + interval);
+                }
+                Err(e) => {
+                    warn!("keepalive failed {}: {}", account.id, e.message);
+                    let attempt = failures.entry(account.id.clone()).or_insert(0);
+                    *attempt = attempt.saturating_add(1);
+                    let delay = if let Some(hint) = e.retry_after {
+                        hint
+                    } else if account.mode == "persistent" {
+                        // Bounded exponential retry: recover quickly from a
+                        // transient drop without hammering CAG during a real
+                        // outage or a broken holder.
+                        3_i64.saturating_mul(1_i64 << (*attempt - 1).min(4)).min(60)
+                    } else {
+                        interval
+                    };
+                    due.insert(account.id.clone(), Utc::now().timestamp() + delay);
+                }
+            }
+        }
+    }
+}
+
+async fn shutdown_desktop_sessions(state: &AppState) {
+    // A container stop must not SIGKILL a live holder.  The guest SPICE
+    // listener can otherwise remain wedged and reject every later TLS
+    // ClientHello before ServerHello until the whole cloud PC is restarted.
+    // ``stop-session`` sends CMSS DISCONNECT_VM, waits for the holder to exit,
+    // and releases the CEM connectId while keeping the login token.
+    let accounts = match state.db.list_cloud_accounts(None) {
+        Ok(accounts) => accounts,
+        Err(err) => {
+            warn!("shutdown: list accounts failed: {}", err);
+            return;
+        }
+    };
+    let _operation_guard = state.operation_lock.lock().await;
+    let mut tasks = tokio::task::JoinSet::new();
+    for account in accounts {
+        let bridge = state.bridge.clone();
+        let runtime = state.db.account_runtime_dir(&account.id);
+        let account_id = account.id.clone();
+        tasks.spawn(async move {
+            let stop_timeout = std::env::var("YD_SHUTDOWN_STOP_TIMEOUT_SECS")
+                .ok()
+                .and_then(|v| v.parse::<u64>().ok())
+                .unwrap_or(55)
+                .max(30);
+            let result = tokio::time::timeout(
+                Duration::from_secs(stop_timeout),
+                bridge.stop_session(&runtime, &account_id),
+            )
+            .await;
+            (account_id, result)
+        });
+    }
+    while let Some(joined) = tasks.join_next().await {
+        match joined {
+            Ok((account_id, Ok(Ok(res)))) if res.ok => {
+                info!("shutdown: desktop session stopped account={}", account_id);
+            }
+            Ok((account_id, Ok(Ok(res)))) => {
+                warn!("shutdown: desktop stop failed account={}: {}", account_id, res.message);
+            }
+            Ok((account_id, Ok(Err(err)))) => {
+                warn!("shutdown: desktop bridge error account={}: {}", account_id, err);
+            }
+            Ok((account_id, Err(_))) => {
+                warn!("shutdown: desktop stop timed out account={}", account_id);
+            }
+            Err(err) => {
+                warn!("shutdown: desktop task failed: {}", err);
+            }
+        }
+    }
+}
+
+#[tokio::main]
+async fn main() -> anyhow::Result<()> {
+    tracing_subscriber::fmt()
+        .with_env_filter(env::var("RUST_LOG").unwrap_or_else(|_| "info".into()))
+        .init();
+
+    let data_dir = PathBuf::from(env::var("DATA_DIR").unwrap_or_else(|_| "/data".into()));
+    let public_dir = PathBuf::from(env::var("PUBLIC_DIR").unwrap_or_else(|_| "/app/public".into()));
+    let index_path = public_dir.join("index.html");
+    let protocol_root = PathBuf::from(env::var("PROTOCOL_ROOT").unwrap_or_else(|_| "/app/protocol".into()));
+    let secrets_path = PathBuf::from(
+        env::var("CEM_SECRETS_PATH").unwrap_or_else(|_| protocol_root.join("secrets/cem_env.json").display().to_string()),
+    );
+    let bridge_script = protocol_root.join("bridge/protocol_bridge.py");
+    let python_bin = env::var("PYTHON_BIN").unwrap_or_else(|_| "python3".into());
+    let admin_username = env::var("ADMIN_USERNAME").unwrap_or_else(|_| "admin".into());
+    let admin_password = env::var("ADMIN_PASSWORD")
+        .context("ADMIN_PASSWORD is required; set ADMIN_USERNAME and ADMIN_PASSWORD in data/proxy.env")?;
+    if admin_password.len() < 12 {
+        warn!("ADMIN_PASSWORD is shorter than 12 characters; use a longer generated password");
+    }
+    let port: u16 = env::var("PORT").ok().and_then(|s| s.parse().ok()).unwrap_or(55088);
+    let bind = format!("0.0.0.0:{}", port);
+
+    // Never ship credentials inside the image.  The operator must mount a
+    // real CEM environment at CEM_SECRETS_PATH.
+    if !secrets_path.exists() {
+        warn!(
+            "CEM secrets are missing at {}; login and data-plane operations will fail until CEM_SECRETS_PATH is configured",
+            secrets_path.display()
+        );
+    }
+
+    let db = Db::open(&data_dir)?;
+    db.ensure_admin(&admin_username, &admin_password)?;
+
+    let bridge = ProtocolBridge::new(
+        python_bin,
+        bridge_script,
+        secrets_path,
+        data_dir.join("protocol_logs"),
+    );
+
+    let state = AppState {
+        db,
+        bridge,
+        admin_username,
+        index_path,
+        tick_lock: Arc::new(Mutex::new(())),
+        operation_lock: Arc::new(Mutex::new(())),
+    };
+
+    let api = Router::new()
+        .route("/health", get(health))
+        .route("/auth/register", post(api_register))
+        .route("/auth/login", post(api_login))
+        .route("/auth/logout", post(api_logout))
+        .route("/auth/me", get(api_me))
+        .route("/dashboard", get(api_dashboard))
+        .route("/accounts", get(api_list_accounts).post(api_create_account))
+        .route("/accounts/:id", get(api_get_account).put(api_update_account).delete(api_delete_account))
+        .route("/accounts/:id/password-login", post(api_password_login))
+        .route("/accounts/:id/send-sms", post(api_send_sms))
+        .route("/accounts/:id/sms-login", post(api_sms_login))
+        .route("/accounts/:id/trust-device", post(api_trust_device))
+        .route("/accounts/:id/two-factor", post(api_two_factor))
+        .route("/accounts/:id/discover", post(api_discover))
+        .route("/accounts/:id/select-machine", post(api_select_machine))
+        .route("/accounts/:id/operate", post(api_operate))
+        .route("/accounts/:id/connect-now", post(api_connect_now))
+        .route("/accounts/:id/enable", post(api_enable))
+        .route("/logs", get(api_logs))
+        .route("/tenants", get(api_list_tenants))
+        .route("/tenants/:id/status", post(api_set_tenant_status))
+        .fallback(api_not_found);
+
+    let static_files = ServeDir::new(&public_dir)
+        .fallback(get(spa_index).with_state(state.clone()));
+
+    let app = Router::new()
+        .nest("/api", api)
+        .fallback_service(static_files)
+        .layer(
+            CorsLayer::new()
+                .allow_origin(Any)
+                .allow_methods(Any)
+                .allow_headers(Any),
+        )
+        .layer(TraceLayer::new_for_http())
+        .with_state(state.clone());
+
+    let scheduler = tokio::spawn(scheduler_loop(state.clone()));
+
+    let addr: SocketAddr = bind.parse()?;
+    info!("ydcloud-platform listening on {}", addr);
+    let listener = tokio::net::TcpListener::bind(addr).await?;
+    let mut sigterm = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
+    let mut sigint = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())?;
+    let shutdown = async move {
+        tokio::select! {
+            _ = sigterm.recv() => info!("SIGTERM received"),
+            _ = sigint.recv() => info!("SIGINT received"),
+        }
+    };
+    axum::serve(listener, app)
+        .with_graceful_shutdown(shutdown)
+        .await?;
+    scheduler.abort();
+    let _ = scheduler.await;
+    info!("HTTP stopped; closing desktop holders gracefully");
+    shutdown_desktop_sessions(&state).await;
+    info!("desktop holders closed");
+    Ok(())
+}
