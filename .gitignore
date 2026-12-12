@@ -1,0 +1,39 @@
+# Runtime state, databases, protocol captures and tenant secrets
+/data/
+/tmp/*
+!/tmp/.gitkeep
+*.db
+*.db-shm
+*.db-wal
+*.log
+
+# Local credentials and environment overrides
+.env
+.env.*
+!.env.example
+protocol/secrets_seed/cem_env.json
+data/proxy.env
+
+# Python
+**/__pycache__/
+*.py[cod]
+.pytest_cache/
+.coverage
+
+# Rust
+**/target/
+
+# Frontend
+frontend/node_modules/
+frontend/.nuxt/
+frontend/.output/
+
+# Editor and OS noise
+.DS_Store
+.idea/
+.vscode/
+
+# Raw live evidence can contain operator-specific diagnostics
+docs/ecloud-live-evidence.json
+
+/frontend/dist

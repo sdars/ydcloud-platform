@@ -1,0 +1,14 @@
+data
+tmp
+docs/ecloud-live-evidence.json
+protocol/secrets_seed/cem_env.json
+**/target
+**/node_modules
+**/.nuxt
+**/.output
+**/.git
+**/__pycache__
+**/*.py[cod]
+.env
+.env.*
+*.log

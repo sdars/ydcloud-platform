@@ -1,0 +1,88 @@
+from __future__ import annotations
+
+import json
+import os
+from pathlib import Path
+from typing import Any
+
+from .models import AccountConfig, DeviceProfile, SessionState
+
+
+class ConfigStore:
+    def __init__(self, root: str | Path):
+        self.root = Path(root)
+        self.accounts_dir = self.root / "accounts"
+        self.devices_dir = self.root / "devices"
+        self.state_dir = self.root / "state"
+        self.secrets_dir = self.root / "secrets"
+        for d in (self.accounts_dir, self.devices_dir, self.state_dir, self.secrets_dir):
+            d.mkdir(parents=True, exist_ok=True)
+            try:
+                d.chmod(0o700)
+            except OSError:
+                pass
+
+    @staticmethod
+    def _write_private(path: Path, data: dict[str, Any]) -> None:
+        tmp = path.with_suffix(path.suffix + ".tmp")
+        tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+        try:
+            os.chmod(tmp, 0o600)
+        except OSError:
+            pass
+        tmp.replace(path)
+        try:
+            path.chmod(0o600)
+        except OSError:
+            pass
+
+    def _json_path(self, folder: Path, account_id: str) -> Path:
+        safe = "".join(c for c in account_id if c.isalnum() or c in "._-") or "account"
+        return folder / f"{safe}.json"
+
+    def save_account(self, cfg: AccountConfig) -> None:
+        self._write_private(self._json_path(self.accounts_dir, cfg.account_id), cfg.__dict__)
+
+    def load_account(self, account_id: str) -> AccountConfig:
+        return AccountConfig(**json.loads(self._json_path(self.accounts_dir, account_id).read_text(encoding="utf-8")))
+
+    def save_device(self, account_id: str, device: DeviceProfile) -> None:
+        p = self._json_path(self.devices_dir, account_id)
+        self._write_private(p, device.to_json())
+
+    def load_device(self, account_id: str) -> DeviceProfile:
+        return self.load_or_create_device(account_id)
+
+    def load_or_create_device(self, account_id: str) -> DeviceProfile:
+        p = self._json_path(self.devices_dir, account_id)
+        if p.exists():
+            return DeviceProfile.from_json(json.loads(p.read_text(encoding="utf-8")))
+        dev = DeviceProfile.stable_for_account(account_id)
+        self._write_private(p, dev.to_json())
+        return dev
+
+    def load_state(self, account_id: str) -> SessionState:
+        p = self._json_path(self.state_dir, account_id)
+        if p.exists():
+            return SessionState.from_json(json.loads(p.read_text(encoding="utf-8")))
+        st = SessionState()
+        self.save_state(account_id, st)
+        return st
+
+    def save_state(self, account_id: str, state: SessionState) -> None:
+        self._write_private(self._json_path(self.state_dir, account_id), state.to_json())
+
+    def list_accounts(self) -> list[str]:
+        return sorted(p.stem for p in self.accounts_dir.glob("*.json"))
+
+    def save_account_secret(self, account_id: str, key: str, value: str) -> None:
+        p = self._json_path(self.secrets_dir, account_id)
+        data = json.loads(p.read_text(encoding="utf-8")) if p.exists() else {}
+        data[key] = value
+        self._write_private(p, data)
+
+    def load_account_secret(self, account_id: str, key: str) -> str | None:
+        p = self._json_path(self.secrets_dir, account_id)
+        if not p.exists():
+            return None
+        return json.loads(p.read_text(encoding="utf-8")).get(key)

@@ -1,0 +1,230 @@
+# Frontend API Contract
+
+Derived exclusively from `backend/src/main.rs`, `backend/src/db.rs` and
+`backend/src/protocol.rs`. The frontend must use these endpoints and must not
+invent mock data or unsupported actions.
+
+## Product classification
+
+- Product: multi-tenant cloud-desktop operations and keepalive control plane.
+- Primary users: tenant operators who own cloud-desktop accounts, and platform
+  administrators who supervise all tenants and accounts.
+- Core jobs: authenticate, add/keepalive cloud accounts, handle trust/SMS/2FA,
+  discover and select a desktop, inspect protocol health, run machine actions,
+  review job history, and administer tenant status.
+
+## Authentication and authorization
+
+- Login returns `{token, tenant}` and also sets the HttpOnly `yd_session` cookie.
+- Protected requests accept any one of:
+  - Cookie `yd_session`
+  - `Authorization: Bearer <token>`
+  - `x-session-token: <token>`
+- The SPA uses same-origin cookies plus a local/session token fallback for
+  development and cookie-blocked contexts.
+- `tenant.role` is `admin` or `tenant`.
+- Admin: sees all accounts, all logs and the tenant directory; can activate or
+  disable tenants.
+- Tenant: sees only accounts and logs owned by its `tenant_id`; may perform
+  account CRUD and account workflows.
+- Unauthenticated API calls return HTTP 401 with `{ok:false,data:null,message}`.
+- Disabled sessions become invalid immediately through `/api/auth/me` or any
+  protected endpoint.
+
+## Response envelope
+
+Success:
+
+```json
+{"ok": true, "data": {}, "message": ""}
+```
+
+Failure uses a non-2xx HTTP status and:
+
+```json
+{"ok": false, "data": null, "message": "readable Chinese error"}
+```
+
+## Endpoints
+
+### Public
+
+| Method | Path | Request | Data |
+|---|---|---|---|
+| GET | `/api/health` | none | `{service,time}` |
+| POST | `/api/auth/register` | `{username,password,display_name?}` | `Tenant` |
+| POST | `/api/auth/login` | `{username,password,remember?}` | `{token,tenant}` + cookie |
+
+Registration requires username length >= 3 and password length >= 6. It does
+not create a session; the UI sends the user to login after success. The configured
+admin username cannot be registered.
+
+### Session
+
+| Method | Path | Request | Data |
+|---|---|---|---|
+| GET | `/api/auth/me` | auth | `Tenant` |
+| POST | `/api/auth/logout` | auth | `{logged_out:true}` |
+
+### Dashboard and logs
+
+| Method | Path | Request | Data |
+|---|---|---|---|
+| GET | `/api/dashboard` | auth | `{stats,accounts,recent_logs,role}` |
+| GET | `/api/logs?account_id=&limit=` | auth | `JobLog[]` |
+
+`stats` contains `total_accounts`, `enabled_accounts`, `online_accounts` and
+`error_accounts`. `limit` is clamped by the backend to 1..500.
+
+### Cloud accounts
+
+| Method | Path | Request | Data |
+|---|---|---|---|
+| GET | `/api/accounts` | auth | `CloudAccount[]` |
+| POST | `/api/accounts` | see below | `CloudAccount` |
+| GET | `/api/accounts/:id` | auth | `{account,protocol}` |
+| PUT | `/api/accounts/:id` | partial update | `CloudAccount` |
+| DELETE | `/api/accounts/:id` | auth | `{deleted:true}` |
+
+Create request:
+
+```json
+{
+  "label": "string",
+  "username": "string",
+  "auth_type": "password",
+  "mode": "periodic|persistent",
+  "interval_seconds": 30,
+  "password": "optional string",
+  "auto_login": false
+}
+```
+
+Update request supports any subset of:
+
+```json
+{
+  "label": "string",
+  "mode": "periodic|persistent",
+  "interval_seconds": 30,
+  "enabled": true,
+  "password": "string",
+  "machine_id": "string",
+  "machine_name": "string",
+  "instance_id": "string",
+  "resource_pool_uid": "string"
+}
+```
+
+Deletion stops the desktop session, logs out the protocol runtime and removes
+the account runtime directory. The UI must require explicit confirmation.
+
+### Account workflow
+
+| Method | Path | Request | Data |
+|---|---|---|---|
+| POST | `/api/accounts/:id/password-login` | `{password?}` | `CloudAccount` |
+| POST | `/api/accounts/:id/send-sms` | `{code_type?,mobile?}` | protocol response data |
+| POST | `/api/accounts/:id/sms-login` | `{code,mobile?}` | `CloudAccount` or protocol data |
+| POST | `/api/accounts/:id/trust-device` | `{code,mobile?}` | protocol response data |
+| POST | `/api/accounts/:id/two-factor` | `{code,password?,mobile?}` | protocol response data |
+| POST | `/api/accounts/:id/discover` | none | `{machines,selected}` |
+| POST | `/api/accounts/:id/select-machine` | `{machine_id,machine_name?,instance_id?,resource_pool_uid?}` | selected machine object |
+| POST | `/api/accounts/:id/operate` | `{operate}` | protocol data |
+| POST | `/api/accounts/:id/connect-now` | none | updated `CloudAccount` |
+| POST | `/api/accounts/:id/enable` | `{enabled:boolean}` | updated `CloudAccount` |
+
+Supported SMS `code_type` values come from the protocol layer and include
+`login`, `trust`, `twoFactorAuth`, `reload`, `transfer`, `active`, `forget`,
+`changeCheck`, `change` and `unbind`. The normal operator flows expose only the
+relevant types for the current authentication stage.
+
+Supported machine operations are `available`, `shutdown`, `restart`, `reload`,
+`connect`, `checkDetail` and `practicalFunction`. Destructive actions require a
+second confirmation in the UI.
+
+### Administration
+
+| Method | Path | Request | Data |
+|---|---|---|---|
+| GET | `/api/tenants` | admin auth | `Tenant[]` |
+| POST | `/api/tenants/:id/status` | `{status:"active"|"disabled"}` | `{id,status}` |
+
+Only `admin` may call tenant administration endpoints.
+
+## Data models
+
+### Tenant
+
+```text
+id, username, display_name, role, status, created_at, updated_at
+```
+
+### CloudAccount
+
+```text
+id, tenant_id, label, username, auth_type, mode, interval_seconds, enabled,
+machine_id, machine_name, instance_id, resource_pool_uid, status, last_error,
+last_ok_at, last_run_at, connect_id, has_password, created_at, updated_at
+```
+
+### JobLog
+
+```text
+id, tenant_id, account_id, action, ok, message, detail, created_at
+```
+
+### Account detail protocol payload
+
+`protocol.data` can contain:
+
+```text
+account, device, state {has_token,has_ticket,mobile,server_login_uid,
+last_connect_id,client_login_uid}, desktop {connected,auth_stage,step2_code,
+tls,ice_sent,proxy_mode,main_linked,ticket_ok,main_init_seen,agent_logon_sent,
+agent_logon_state,channels_list_seen,auth_complete,display_mode,
+display_frames,display_video_bytes,display_video_packets,cursor,
+input_modifiers,mouse_motion_acks,audio_mode,audio_start,audio_packets,
+audio_bytes,audio_payload_len,audio_volume,audio_mute,audio_latency_ms,
+record_start,record_packets,file_xfer_tasks,file_xfer_statuses,
+file_xfer_incoming,file_xfer_bytes_out,file_xfer_bytes_in,
+clipboard_text_len,clipboard_png_len,clipboard_offer_text_len,
+clipboard_offer_png_len,remote_clipboard_types,clipboard_requests,
+clipboard_grab_count,agent_caps_words,channel_rx_counts,logon_type,
+secondary_channels}
+```
+
+## Account and job states
+
+Account state values seen in backend/bridge code include:
+
+`created`, `logged_in`, `need_trust`, `trusted_no_token`, `need_sms`,
+`login_failed`, `ready`, `enabled`, `disabled`, `online`, `connected`,
+`periodic_ok`, `heartbeat_ok`, `ok`, `error`.
+
+The frontend maps these to human-readable Chinese status labels without hiding
+the underlying value in a debug details drawer.
+
+## Scheduling semantics
+
+- `interval_seconds` is clamped to a minimum of 5 seconds.
+- `enabled=false` removes the account from scheduler ticks.
+- `periodic` reports connect/keepalive results at the configured interval.
+- Both modes hold the live desktop when possible and share the same durable
+  failure streak/retry deadline. A short interval cannot bypass protocol
+  backoff; `persistent` only changes the normal keepalive cadence.
+- `connect-now` runs one real keepalive tick immediately.
+
+## Frontend state requirements
+
+- Hydrate `/api/auth/me`, `/api/dashboard`, `/api/accounts` and `/api/logs` on
+  authenticated route entry without requiring a manual refresh trigger.
+- Represent every pending operation with a local action key so duplicate
+  submissions are blocked while the real request is in flight.
+- Surface backend `message` values directly for request errors; never replace
+  them with fake success states.
+- Keep account IDs out of primary visual surfaces. Use account labels and masked
+  login identities; expose raw identifiers only in a deliberate diagnostic
+  details section.
+- Never render `detail` JSON as a primary result. Convert it to readable
+  timeline/status rows.
