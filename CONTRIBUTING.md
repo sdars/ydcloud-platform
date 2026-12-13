@@ -17,8 +17,10 @@
 - 所有二进制载荷经过 `json_safe` 边界。
 - 凭据不得进入源码、镜像、日志、测试夹具或前端状态。
 
-## 本地检查
+## 远程检查
+
+将 `YD_BUILD_HOST` 设为专用编译机的 SSH 地址。部署机只导入通过验证的镜像。
 
 ```bash
-scripts/verify.sh
+scripts/remote-build.sh --verify-only
 ```

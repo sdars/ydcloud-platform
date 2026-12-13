@@ -3412,6 +3412,8 @@ class DesktopSession:
                 if getattr(self, "_aux_sock", None) is not None:
                     socks.append(self._aux_sock)
                 r, _, x = select.select(socks, [], socks, 2.0)
+                if self._stop.is_set():
+                    break
                 if x:
                     self._mark_close("socket exceptional")
                     break
@@ -3470,6 +3472,8 @@ class DesktopSession:
                 break
 
     def _mark_close(self, reason: str) -> None:
+        if self._stop.is_set():
+            return
         self.last_error = str(reason or "desktop session closed")[:300]
         self.close_reason = self.last_error
         self.close_at = time.time()
@@ -5299,7 +5303,13 @@ class DesktopSession:
 
     def close(self) -> None:
         with self._lock:
+            thread = self._thread
             self.close_unlocked()
+        # The reader may need this lock while finishing. Join outside it.
+        if thread is not None and thread is not threading.current_thread():
+            thread.join(timeout=6.0)
+            if not thread.is_alive() and thread is self._thread:
+                self._thread = None
 
     def close_unlocked(self) -> None:
         self._send_server_disconnect_vm_unlocked()
@@ -5796,31 +5806,32 @@ def _start_desktop_session_unlocked(account_id: str, params: dict[str, Any]) -> 
             pass
 
     holder_script = _Path(__file__).with_name("desktop_holder.py")
-    logf = open(paths["log"], "ab", buffering=0)
-    try:
-        os.chmod(paths["log"], 0o600)
-    except OSError:
-        pass
-    holder_started_at = time.time()
-    proc = _subprocess.Popen(
-        [
-            os.environ.get("PYTHON_BIN") or "python3",
-            str(holder_script),
-            "--account-id",
-            account_id,
-            "--params-file",
-            str(paths["params"]),
-            "--status-file",
-            str(paths["status"]),
-            "--pid-file",
-            str(paths["pid"]),
-        ],
-        stdout=logf,
-        stderr=logf,
-        start_new_session=True,
-        cwd=str(_Path(__file__).resolve().parents[1]),
-        env=os.environ.copy(),
-    )
+    with open(paths["log"], "ab", buffering=0) as logf:
+        try:
+            os.chmod(paths["log"], 0o600)
+        except OSError:
+            pass
+        holder_started_at = time.time()
+        proc = _subprocess.Popen(
+            [
+                os.environ.get("PYTHON_BIN") or "python3",
+                str(holder_script),
+                "--account-id",
+                account_id,
+                "--params-file",
+                str(paths["params"]),
+                "--status-file",
+                str(paths["status"]),
+                "--pid-file",
+                str(paths["pid"]),
+            ],
+            stdin=_subprocess.DEVNULL,
+            stdout=logf,
+            stderr=logf,
+            start_new_session=True,
+            cwd=str(_Path(__file__).resolve().parents[1]),
+            env=os.environ.copy(),
+        )
     # wait for status
     ready_timeout = max(10.0, float(os.environ.get("YD_HOLDER_READY_TIMEOUT", "75")))
     deadline = time.time() + ready_timeout

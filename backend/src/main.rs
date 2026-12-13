@@ -1,5 +1,7 @@
 mod db;
 mod protocol;
+#[cfg(test)]
+mod resource_tests;
 
 use axum::{
     extract::{Path, Query, State},
@@ -22,7 +24,8 @@ use std::{
     sync::Arc,
     time::Duration,
 };
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, Notify};
+use tokio::time::Instant;
 use tower_http::{
     cors::{Any, CorsLayer},
     services::ServeDir,
@@ -36,8 +39,8 @@ struct AppState {
     bridge: ProtocolBridge,
     admin_username: String,
     index_path: PathBuf,
-    tick_lock: Arc<Mutex<()>>,
-    operation_lock: Arc<Mutex<()>>,
+    wake_scheduler: Arc<Notify>,
+    schedule: Arc<Mutex<HashMap<String, NextRun>>>,
 }
 
 #[derive(Serialize)]
@@ -337,11 +340,6 @@ async fn ensure_runtime_initialized(state: &AppState, account: &CloudAccount) ->
     let runtime = state.db.account_runtime_dir(&account.id);
     let marker = runtime.join("accounts").join(format!("{}.json", account.id));
     if marker.exists() {
-        // still sync mode/interval
-        let _ = state
-            .bridge
-            .update_account(&runtime, &account.id, &account.mode, account.interval_seconds)
-            .await;
         return Ok(());
     }
     let res = state
@@ -543,6 +541,7 @@ async fn api_update_account(
         Ok(u) => u,
         Err(e) => return e,
     };
+    let mut schedule = state.schedule.lock().await;
     let account = match state.db.get_cloud_account(&id) {
         Ok(Some(a)) => a,
         Ok(None) => return err(StatusCode::NOT_FOUND, "账号不存在"),
@@ -562,35 +561,38 @@ async fn api_update_account(
         req.machine_name.as_deref(),
         req.instance_id.as_deref(),
         req.resource_pool_uid.as_deref(),
+        (req.enabled == Some(false)).then_some("disabled"),
         None,
         None,
         None,
-        None,
-        None,
+        (req.enabled == Some(false)).then_some(None),
     ) {
         Ok(a) => a,
         Err(e) => return err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
     };
+    if updated.enabled != account.enabled || updated.mode != account.mode ||
+        updated.interval_seconds != account.interval_seconds {
+        schedule.remove(&id);
+        state.wake_scheduler.notify_one();
+    }
+    if req.enabled == Some(false) {
+        if let Err(e) = stop_disabled_account(&state, &account).await {
+            return err(StatusCode::BAD_GATEWAY, e);
+        }
+    }
     if let Err(e) = ensure_runtime_initialized(&state, &updated).await {
         return err(StatusCode::BAD_GATEWAY, e);
     }
     let runtime = state.db.account_runtime_dir(&id);
-    let _ = state
-        .bridge
-        .update_account(&runtime, &id, &updated.mode, updated.interval_seconds)
-        .await;
-    if updated.machine_id.is_some() {
-        let _ = state
-            .bridge
-            .select_machine(
-                &runtime,
-                &id,
-                updated.machine_id.as_deref().unwrap_or(""),
-                updated.machine_name.as_deref().unwrap_or(""),
-                updated.instance_id.as_deref().unwrap_or(""),
-                updated.resource_pool_uid.as_deref().unwrap_or(""),
-            )
-            .await;
+    if updated.mode != account.mode || updated.interval_seconds != account.interval_seconds ||
+        updated.machine_id != account.machine_id || updated.machine_name != account.machine_name ||
+        updated.instance_id != account.instance_id || updated.resource_pool_uid != account.resource_pool_uid
+    {
+        match state.bridge.update_account(&runtime, &updated).await {
+            Ok(result) if result.ok => {}
+            Ok(result) => return err(StatusCode::BAD_GATEWAY, result.message),
+            Err(e) => return err(StatusCode::BAD_GATEWAY, e.to_string()),
+        }
     }
     ok(updated).into_response()
 }
@@ -600,6 +602,7 @@ async fn api_delete_account(State(state): State<AppState>, headers: HeaderMap, P
         Ok(u) => u,
         Err(e) => return e,
     };
+    let mut schedule = state.schedule.lock().await;
     let account = match state.db.get_cloud_account(&id) {
         Ok(Some(a)) => a,
         Ok(None) => return err(StatusCode::NOT_FOUND, "账号不存在"),
@@ -610,7 +613,11 @@ async fn api_delete_account(State(state): State<AppState>, headers: HeaderMap, P
     }
     let runtime = state.db.account_runtime_dir(&id);
     let _ = state.bridge.logout(&runtime, &id).await;
-    let _ = state.db.delete_cloud_account(&id);
+    if let Err(e) = state.db.delete_cloud_account(&id) {
+        return err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string());
+    }
+    schedule.remove(&id);
+    state.wake_scheduler.notify_one();
     let _ = std::fs::remove_dir_all(runtime);
     ok(json!({"deleted": true})).into_response()
 }
@@ -996,6 +1003,7 @@ async fn api_connect_now(State(state): State<AppState>, headers: HeaderMap, Path
         Ok(u) => u,
         Err(e) => return e,
     };
+    let mut schedule = state.schedule.lock().await;
     let account = match state.db.get_cloud_account(&id) {
         Ok(Some(a)) => a,
         Ok(None) => return err(StatusCode::NOT_FOUND, "账号不存在"),
@@ -1004,10 +1012,23 @@ async fn api_connect_now(State(state): State<AppState>, headers: HeaderMap, Path
     if let Err(e) = ensure_account_access(&user, &account) {
         return e;
     }
-    match run_keepalive_once(&state, &account).await {
+    let result = run_and_schedule(&state, &account, &mut schedule).await;
+    state.wake_scheduler.notify_one();
+    match result {
         Ok(a) => ok(a).into_response(),
         Err(e) => err(StatusCode::BAD_GATEWAY, e.message),
     }
+}
+
+async fn stop_disabled_account(state: &AppState, account: &CloudAccount) -> Result<(), String> {
+    let runtime = state.db.account_runtime_dir(&account.id);
+    if account.connect_id.is_some() || runtime.join("desktop_holder/holder.pid").exists() {
+        let res = state.bridge.stop_session(&runtime, &account.id).await.map_err(|e| e.to_string())?;
+        if !res.ok {
+            return Err(res.message);
+        }
+    }
+    Ok(())
 }
 
 async fn api_enable(
@@ -1020,6 +1041,7 @@ async fn api_enable(
         Ok(u) => u,
         Err(e) => return e,
     };
+    let mut schedule = state.schedule.lock().await;
     let account = match state.db.get_cloud_account(&id) {
         Ok(Some(a)) => a,
         Ok(None) => return err(StatusCode::NOT_FOUND, "账号不存在"),
@@ -1034,9 +1056,20 @@ async fn api_enable(
         None, None, None, Some(enabled), None, None, None, None, None,
         Some(if enabled { "enabled" } else { "disabled" }),
         Some(None),
-        None, None, None,
+        None, None, (!enabled).then_some(None),
     ) {
-        Ok(a) => ok(a).into_response(),
+        Ok(a) => {
+            if enabled != account.enabled {
+                schedule.remove(&id);
+                state.wake_scheduler.notify_one();
+            }
+            if !enabled {
+                if let Err(e) = stop_disabled_account(&state, &account).await {
+                    return err(StatusCode::BAD_GATEWAY, e);
+                }
+            }
+            ok(a).into_response()
+        }
         Err(e) => err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
     }
 }
@@ -1111,47 +1144,24 @@ async fn run_keepalive_once(
     state: &AppState,
     account: &CloudAccount,
 ) -> Result<CloudAccount, KeepaliveFailure> {
-    // The scheduler and the manual connect-now endpoint can otherwise enter
-    // the holder lifecycle at the same time: both may observe a missing PID,
-    // both may spawn a holder, and one may stop the other mid-TLS handshake.
-    // Serialize all protocol lifecycle operations at the control-plane edge.
-    let _operation_guard = state.operation_lock.lock().await;
     ensure_runtime_initialized(state, account).await?;
     let runtime = state.db.account_runtime_dir(&account.id);
-    // 若仅有 ticket 或会话丢失，优先用协议 status/ticket 恢复；失败且有密码则自动重登
-    if let Ok(st) = state.bridge.status(&runtime, &account.id).await {
-        let has_token = st.data.get("state").and_then(|s| s.get("has_token")).and_then(|v| v.as_bool()).unwrap_or(false);
-        if !has_token {
-            if let Some(pw) = state.db.get_account_password(&account.id).ok().flatten() {
-                let _ = login_password_flow(state, account, &pw).await;
+    let mut res = state.bridge.keepalive_tick(&runtime, account).await.map_err(|e| e.to_string())?;
+    // Only a pre-flight missing-login result can be retried. A timed out
+    // operation may already have performed work and must not be replayed.
+    if !res.ok && res.data.get("needs_login") == Some(&Value::Bool(true)) {
+        if let Some(pw) = state.db.get_account_password(&account.id).ok().flatten() {
+            if let Ok(updated) = login_password_flow(state, account, &pw).await {
+                if !matches!(updated.status.as_str(), "logged_in" | "ready") {
+                    return Err(KeepaliveFailure {
+                        message: updated.last_error.unwrap_or(updated.status),
+                        retry_after: Some(600),
+                    });
+                }
+                res = state.bridge.keepalive_tick(&runtime, &updated).await.map_err(|e| e.to_string())?;
             }
         }
     }
-    // ensure mode/interval synced
-    let _ = state
-        .bridge
-        .update_account(&runtime, &account.id, &account.mode, account.interval_seconds)
-        .await;
-    if let (Some(mid), _) = (account.machine_id.as_ref(), account.machine_name.as_ref()) {
-        if !mid.is_empty() {
-            let _ = state
-                .bridge
-                .select_machine(
-                    &runtime,
-                    &account.id,
-                    mid,
-                    account.machine_name.as_deref().unwrap_or(""),
-                    account.instance_id.as_deref().unwrap_or(""),
-                    account.resource_pool_uid.as_deref().unwrap_or(""),
-                )
-                .await;
-        }
-    }
-    let res = state
-        .bridge
-        .keepalive_tick(&runtime, &account.id)
-        .await
-        .map_err(|e| e.to_string())?;
     let connect_id = res
         .data
         .get("connect_id")
@@ -1215,7 +1225,7 @@ async fn run_keepalive_once(
         "keepalive",
         res.ok,
         if display_message.is_empty() { status } else { &display_message },
-        res.data.clone(),
+        res.data,
     );
     if res.ok {
         Ok(updated)
@@ -1231,58 +1241,84 @@ async fn run_keepalive_once(
     }
 }
 
+struct NextRun {
+    at: Instant,
+    failures: u32,
+}
+
+fn next_run(interval: i64, failures: u32, retry_after: Option<i64>) -> NextRun {
+    let interval = interval.max(5);
+    // A failing account cannot make the scheduler run faster than its
+    // configured cadence. Respect longer protocol recovery deadlines.
+    let backoff = if failures == 0 { 0 } else {
+        (5_i64 << (failures - 1).min(7)).min(600)
+    };
+    let seconds = interval.max(backoff).max(retry_after.unwrap_or(0));
+    let now = Instant::now();
+    let at = now.checked_add(Duration::from_secs(seconds as u64))
+        .unwrap_or_else(|| now + Duration::from_secs(86400 * 365));
+    NextRun { at, failures }
+}
+
+// The schedule lock serializes manual and automatic runs, including their
+// completion-based deadlines. A disable/delete can never race a stale tick.
+async fn run_and_schedule(
+    state: &AppState,
+    account: &CloudAccount,
+    schedule: &mut HashMap<String, NextRun>,
+) -> Result<CloudAccount, KeepaliveFailure> {
+    let result = run_keepalive_once(state, account).await;
+    if account.enabled {
+        let previous = schedule.get(&account.id).map_or(0, |item| item.failures);
+        let (failures, hint) = match &result {
+            Ok(_) => (0, None),
+            Err(e) => (previous.saturating_add(1), e.retry_after),
+        };
+        schedule.insert(account.id.clone(), next_run(account.interval_seconds, failures, hint));
+    }
+    result
+}
+
+async fn run_due_accounts(state: &AppState) -> anyhow::Result<Option<Instant>> {
+    let ids = {
+        let mut schedule = state.schedule.lock().await;
+        let ids = state.db.enabled_account_ids()?;
+        schedule.retain(|id, _| ids.contains(id));
+        ids
+    };
+    for id in ids {
+        let mut schedule = state.schedule.lock().await;
+        if schedule.get(&id).is_some_and(|next| next.at > Instant::now()) {
+            continue;
+        }
+        let Some(account) = state.db.get_cloud_account(&id)?.filter(|a| a.enabled) else {
+            schedule.remove(&id);
+            continue;
+        };
+        if let Err(e) = run_and_schedule(state, &account, &mut schedule).await {
+            warn!("keepalive failed {}: {}", account.id, e.message);
+        }
+    }
+    let schedule = state.schedule.lock().await;
+    Ok(schedule.values().map(|item| item.at).min())
+}
+
 async fn scheduler_loop(state: AppState) {
-    let mut due: HashMap<String, i64> = HashMap::new();
-    let mut failures: HashMap<String, u32> = HashMap::new();
     loop {
-        tokio::time::sleep(Duration::from_secs(2)).await;
-        let _guard = state.tick_lock.lock().await;
-        let accounts = match state.db.list_cloud_accounts(None) {
-            Ok(a) => a,
+        let deadline = match run_due_accounts(&state).await {
+            Ok(deadline) => deadline,
             Err(e) => {
-                error!("list accounts failed: {}", e);
-                continue;
+                error!("scheduler database error: {}", e);
+                Some(Instant::now() + Duration::from_secs(30))
             }
         };
-        let now = Utc::now().timestamp();
-        for account in accounts {
-            if !account.enabled {
-                due.remove(&account.id);
-                failures.remove(&account.id);
-                continue;
+        if let Some(at) = deadline {
+            tokio::select! {
+                _ = tokio::time::sleep_until(at) => {},
+                _ = state.wake_scheduler.notified() => {},
             }
-            let interval = account.interval_seconds.max(5);
-            let next = due.get(&account.id).copied().unwrap_or(0);
-            if now < next {
-                continue;
-            }
-            info!("keepalive tick account={} mode={}", account.id, account.mode);
-            match run_keepalive_once(&state, &account).await {
-                Ok(_) => {
-                    failures.remove(&account.id);
-                    // Use completion time, not the timestamp captured before
-                    // the potentially slow holder/TLS handshake.  Otherwise a
-                    // long but successful tick would schedule the next one in
-                    // the past and cause an immediate duplicate run.
-                    due.insert(account.id.clone(), Utc::now().timestamp() + interval);
-                }
-                Err(e) => {
-                    warn!("keepalive failed {}: {}", account.id, e.message);
-                    let attempt = failures.entry(account.id.clone()).or_insert(0);
-                    *attempt = attempt.saturating_add(1);
-                    let delay = if let Some(hint) = e.retry_after {
-                        hint
-                    } else if account.mode == "persistent" {
-                        // Bounded exponential retry: recover quickly from a
-                        // transient drop without hammering CAG during a real
-                        // outage or a broken holder.
-                        3_i64.saturating_mul(1_i64 << (*attempt - 1).min(4)).min(60)
-                    } else {
-                        interval
-                    };
-                    due.insert(account.id.clone(), Utc::now().timestamp() + delay);
-                }
-            }
+        } else {
+            state.wake_scheduler.notified().await;
         }
     }
 }
@@ -1300,11 +1336,14 @@ async fn shutdown_desktop_sessions(state: &AppState) {
             return;
         }
     };
-    let _operation_guard = state.operation_lock.lock().await;
+    let _operation_guard = state.schedule.lock().await;
     let mut tasks = tokio::task::JoinSet::new();
     for account in accounts {
         let bridge = state.bridge.clone();
         let runtime = state.db.account_runtime_dir(&account.id);
+        if account.connect_id.is_none() && !runtime.join("desktop_holder/holder.pid").exists() {
+            continue;
+        }
         let account_id = account.id.clone();
         tasks.spawn(async move {
             let stop_timeout = std::env::var("YD_SHUTDOWN_STOP_TIMEOUT_SECS")
@@ -1341,8 +1380,30 @@ async fn shutdown_desktop_sessions(state: &AppState) {
     }
 }
 
+fn main() -> anyhow::Result<()> {
+    if std::env::args().nth(1).as_deref() == Some("--healthcheck") {
+        return healthcheck();
+    }
+    run_server()
+}
+
+fn healthcheck() -> anyhow::Result<()> {
+    use std::io::{BufRead, BufReader, Read, Write};
+    use std::net::TcpStream;
+    let port = env::var("PORT").ok().and_then(|s| s.parse::<u16>().ok()).unwrap_or(55088);
+    let limit = Duration::from_secs(2);
+    let mut socket = TcpStream::connect_timeout(&([127, 0, 0, 1], port).into(), limit)?;
+    socket.set_read_timeout(Some(limit))?;
+    socket.set_write_timeout(Some(limit))?;
+    socket.write_all(b"GET /api/health HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")?;
+    let mut line = String::new();
+    BufReader::new(socket.take(1024)).read_line(&mut line)?;
+    anyhow::ensure!(line.starts_with("HTTP/1.1 200 "), "health endpoint unavailable");
+    Ok(())
+}
+
 #[tokio::main]
-async fn main() -> anyhow::Result<()> {
+async fn run_server() -> anyhow::Result<()> {
     tracing_subscriber::fmt()
         .with_env_filter(env::var("RUST_LOG").unwrap_or_else(|_| "info".into()))
         .init();
@@ -1389,8 +1450,8 @@ async fn main() -> anyhow::Result<()> {
         bridge,
         admin_username,
         index_path,
-        tick_lock: Arc::new(Mutex::new(())),
-        operation_lock: Arc::new(Mutex::new(())),
+        wake_scheduler: Arc::new(Notify::new()),
+        schedule: Arc::new(Mutex::new(HashMap::new())),
     };
 
     let api = Router::new()
@@ -1451,6 +1512,7 @@ async fn main() -> anyhow::Result<()> {
     scheduler.abort();
     let _ = scheduler.await;
     info!("HTTP stopped; closing desktop holders gracefully");
+    state.bridge.shutdown().await;
     shutdown_desktop_sessions(&state).await;
     info!("desktop holders closed");
     Ok(())

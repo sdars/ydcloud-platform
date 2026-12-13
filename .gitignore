@@ -13,6 +13,8 @@
 !.env.example
 protocol/secrets_seed/cem_env.json
 data/proxy.env
+*.agekey
+*.tar.gz.age
 
 # Python
 **/__pycache__/

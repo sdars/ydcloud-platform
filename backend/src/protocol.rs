@@ -1,10 +1,36 @@
 use anyhow::{anyhow, Context, Result};
-use serde_json::Value;
+use crate::db::CloudAccount;
+use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::sync::Arc;
 use std::time::Duration;
-use tokio::process::Command;
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::process::{Child, Command};
+use tokio::sync::Mutex;
+use tokio::task::JoinHandle;
+use tokio::time::{timeout, Instant};
+
+const MAX_REPLY: u64 = 4 * 1024 * 1024;
+
+struct IdleWorker {
+    child: Child,
+    expires: Instant,
+    timer: JoinHandle<()>,
+}
+
+async fn stop_worker(mut child: Child) {
+    drop(child.stdin.take());
+    if timeout(Duration::from_secs(2), child.wait()).await.is_err() {
+        let _ = child.kill().await;
+    }
+}
+
+fn bridge_timeout() -> Duration {
+    Duration::from_secs(std::env::var("YD_BRIDGE_TIMEOUT_SECS")
+        .ok().and_then(|v| v.parse().ok()).unwrap_or(180).max(30))
+}
 
 #[derive(Clone)]
 pub struct ProtocolBridge {
@@ -12,6 +38,8 @@ pub struct ProtocolBridge {
     bridge_script: PathBuf,
     secrets_path: PathBuf,
     log_root: PathBuf,
+    worker: Arc<Mutex<Option<IdleWorker>>>,
+    pub(crate) idle_timeout: Duration,
 }
 
 #[derive(Debug, Clone)]
@@ -19,7 +47,6 @@ pub struct BridgeResult {
     pub ok: bool,
     pub data: Value,
     pub message: String,
-    pub raw: String,
 }
 
 impl ProtocolBridge {
@@ -29,7 +56,69 @@ impl ProtocolBridge {
             bridge_script: bridge_script.into(),
             secrets_path: secrets_path.into(),
             log_root: log_root.into(),
+            worker: Arc::new(Mutex::new(None)),
+            idle_timeout: Duration::from_secs(90),
         }
+    }
+
+    pub async fn shutdown(&self) {
+        if let Some(idle) = self.worker.lock().await.take() {
+            idle.timer.abort();
+            stop_worker(idle.child).await;
+        }
+    }
+
+    // One in-flight request per interpreter. Take it out of the pool before
+    // writing so cancellation drops the child and can never leave a response
+    // for a different account. Never replay a partially executed operation.
+    async fn request(&self, request: Value) -> Result<BridgeResult> {
+        let mut input = serde_json::to_vec(&request)?;
+        input.push(b'\n');
+        let mut slot = self.worker.lock().await;
+        let existing = match slot.take() {
+            Some(mut idle) => {
+                idle.timer.abort();
+                if idle.child.try_wait()?.is_none() { Some(idle.child) } else { None }
+            }
+            None => None,
+        };
+        let mut child = match existing {
+            Some(child) => child,
+            None => Command::new(&self.python_bin)
+                .arg(&self.bridge_script).arg("--worker").arg(&self.secrets_path)
+                .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null())
+                .kill_on_drop(true).spawn().context("start protocol worker")?,
+        };
+        let reply = timeout(bridge_timeout(), async {
+            child.stdin.as_mut().context("worker stdin")?.write_all(&input).await?;
+            let stdout = child.stdout.as_mut().context("worker stdout")?;
+            let mut line = String::new();
+            BufReader::new(stdout.take(MAX_REPLY)).read_line(&mut line).await?;
+            if !line.ends_with('\n') {
+                return Err(anyhow!("incomplete protocol worker response"));
+            }
+            Self::parse(&line, "")
+        }).await.unwrap_or_else(|_| Err(anyhow!("protocol worker timeout")));
+        if reply.is_err() {
+            let _ = child.kill().await;
+            return reply;
+        }
+
+        let pool = Arc::downgrade(&self.worker);
+        let expires = Instant::now() + self.idle_timeout;
+        let timer = tokio::spawn(async move {
+            tokio::time::sleep_until(expires).await;
+            if let Some(pool) = pool.upgrade() {
+                let mut slot = pool.lock().await;
+                if slot.as_ref().is_some_and(|idle| idle.expires == expires) {
+                    if let Some(idle) = slot.take() {
+                        stop_worker(idle.child).await;
+                    }
+                }
+            }
+        });
+        *slot = Some(IdleWorker { child, expires, timer });
+        reply
     }
 
     pub async fn run(
@@ -62,14 +151,10 @@ impl ProtocolBridge {
             .stderr(Stdio::piped())
             .kill_on_drop(true);
 
-        let timeout_secs = std::env::var("YD_BRIDGE_TIMEOUT_SECS")
-            .ok()
-            .and_then(|v| v.parse::<u64>().ok())
-            .unwrap_or(180)
-            .max(30);
-        let output = tokio::time::timeout(Duration::from_secs(timeout_secs), cmd.output())
+        let budget = bridge_timeout();
+        let output = timeout(budget, cmd.output())
             .await
-            .map_err(|_| anyhow!("protocol bridge timeout after {}s", timeout_secs))?
+            .map_err(|_| anyhow!("protocol bridge timeout after {}s", budget.as_secs()))?
             .context("run protocol bridge")?;
         let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
         let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
@@ -78,9 +163,13 @@ impl ProtocolBridge {
         }
         // take last non-empty line as JSON
         let line = stdout.lines().rev().find(|l| !l.trim().is_empty()).unwrap_or(&stdout);
-        let parsed: Value = serde_json::from_str(line).with_context(|| format!("parse bridge json: {} | stderr={}", line, stderr))?;
-        let ok = parsed.get("ok").and_then(|v| v.as_bool()).unwrap_or(false);
-        let data = parsed.get("data").cloned().unwrap_or(Value::Null);
+        Self::parse(line, &stderr)
+    }
+
+    fn parse(line: &str, stderr: &str) -> Result<BridgeResult> {
+        let mut parsed: Value = serde_json::from_str(line).context("parse bridge response")?;
+        let ok = parsed.get("ok").and_then(Value::as_bool).context("missing bridge status")?;
+        let data = parsed["data"].take();
         let message = parsed
             .get("message")
             .and_then(|v| v.as_str())
@@ -89,8 +178,7 @@ impl ProtocolBridge {
         Ok(BridgeResult {
             ok,
             data,
-            message: if message.is_empty() { stderr } else { message },
-            raw: stdout,
+            message: if message.is_empty() { stderr.to_owned() } else { message },
         })
     }
 
@@ -226,32 +314,34 @@ impl ProtocolBridge {
     }
 
     pub async fn status(&self, runtime_dir: &Path, account_id: &str) -> Result<BridgeResult> {
-        self.run(runtime_dir, account_id, "status", &[account_id], HashMap::new()).await
+        self.request(json!({
+            "command": "status", "runtime": runtime_dir, "account_id": account_id
+        })).await
     }
 
-    pub async fn update_account(&self, runtime_dir: &Path, account_id: &str, mode: &str, interval: i64) -> Result<BridgeResult> {
-        let interval_s = interval.to_string();
-        let owned = vec![
-            account_id.to_string(),
-            "--mode".into(),
-            mode.to_string(),
-            "--interval".into(),
-            interval_s,
-        ];
-        let refs: Vec<&str> = owned.iter().map(|s| s.as_str()).collect();
-        self.run(runtime_dir, account_id, "update-account", &refs, HashMap::new()).await
-    }
-
-    pub async fn ensure_connected(&self, runtime_dir: &Path, account_id: &str) -> Result<BridgeResult> {
-        self.run(runtime_dir, account_id, "ensure-connected", &[account_id], HashMap::new()).await
+    pub async fn update_account(&self, runtime_dir: &Path, account: &CloudAccount) -> Result<BridgeResult> {
+        self.account_request("update-account", runtime_dir, account).await
     }
 
     pub async fn stop_session(&self, runtime_dir: &Path, account_id: &str) -> Result<BridgeResult> {
         self.run(runtime_dir, account_id, "stop-session", &[account_id], HashMap::new()).await
     }
 
-    pub async fn keepalive_tick(&self, runtime_dir: &Path, account_id: &str) -> Result<BridgeResult> {
-        self.run(runtime_dir, account_id, "keepalive-tick", &[account_id], HashMap::new()).await
+    pub async fn keepalive_tick(&self, runtime_dir: &Path, account: &CloudAccount) -> Result<BridgeResult> {
+        self.account_request("keepalive-tick", runtime_dir, account).await
+    }
+
+    async fn account_request(&self, command: &str, runtime_dir: &Path, account: &CloudAccount) -> Result<BridgeResult> {
+        let day = chrono::Local::now().format("%Y-%m-%d").to_string();
+        self.request(json!({
+            "command": command, "runtime": runtime_dir, "account_id": account.id,
+            "log_dir": self.log_root.join(day).join(&account.id),
+            "settings": {
+                "mode": account.mode, "interval_seconds": account.interval_seconds,
+                "machine_id": account.machine_id, "machine_name": account.machine_name,
+                "instance_id": account.instance_id, "resource_pool_uid": account.resource_pool_uid
+            }
+        })).await
     }
 
     pub async fn logout(&self, runtime_dir: &Path, account_id: &str) -> Result<BridgeResult> {

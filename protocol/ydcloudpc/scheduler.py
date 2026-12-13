@@ -112,12 +112,12 @@ class CloudPcRunner:
             finally:
                 i += 1
             if loops == 0 or i < loops:
-                time.sleep(max(1, self.account.interval_seconds))
+                time.sleep(max(5, self.account.interval_seconds))
 
     def persistent(self, loops: int = 1) -> None:
         i = 0
+        failures = 0
         while loops == 0 or i < loops:
-            wait_before_next = True
             try:
                 if self.state.last_connect_id:
                     # 已有活动连接时不重新 machineConnect，只按配置间隔上报保活。
@@ -139,16 +139,17 @@ class CloudPcRunner:
                         )
                         self.transport.post(UPDATE_SESSION_STATUS_PATH, req)
             except Exception:
-                # 持续连接模式：异常视为断开，清空连接态并立即进入下一轮重连，
-                # 不等待周期模式的 interval。异常细节保留在 transport/CSAP 日志。
+                # A fast local failure must not spin through the reconnect loop.
                 self.state.last_connect_id = None
                 self.state.client_connect_id = None
-                wait_before_next = False
+                failures = min(8, failures + 1)
+            else:
+                failures = 0
             finally:
                 i += 1
             if loops == 0 or i < loops:
-                if wait_before_next:
-                    time.sleep(max(1, self.account.interval_seconds))
+                backoff = min(600, 5 << (failures - 1)) if failures else 0
+                time.sleep(max(5, self.account.interval_seconds, backoff))
 
 
 def _response_body(resp):

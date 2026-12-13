@@ -18,6 +18,13 @@ from ydcloudpc.desktop_session import DesktopSession, desktop_status_live, proce
 from ydcloudpc.json_safe import dumps as json_dumps  # noqa: E402
 
 
+STATUS_INTERVAL_SECONDS = 5.0
+
+
+def status_due(connected: bool, now: float, next_write: float) -> bool:
+    return not connected or now >= next_write
+
+
 def write_status(path: Path, payload: dict) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_suffix(path.suffix + ".tmp")
@@ -85,6 +92,9 @@ def write_reconnect_marker(status_path: Path, status: dict) -> None:
 
 
 def main() -> int:
+    # A pooled parent reaps holders automatically. Restore normal child
+    # handling here for any decoder subprocess owned by the holder.
+    signal.signal(signal.SIGCHLD, signal.SIG_DFL)
     ap = argparse.ArgumentParser()
     ap.add_argument("--account-id", required=True)
     ap.add_argument("--params-file", required=True)
@@ -267,7 +277,13 @@ def main() -> int:
                 tls_app_rx=int(sess.tls_app_rx),
                 tls_app_tx=int(sess.tls_app_tx),
             )
+            next_write = 0.0
             while not stop["flag"]:
+                now = time.monotonic()
+                if not status_due(sess.connected, now, next_write):
+                    time.sleep(1.0)
+                    continue
+                next_write = now + STATUS_INTERVAL_SECONDS
                 st = sess.status()
                 write_status(
                     status_path,

@@ -12,3 +12,5 @@ protocol/secrets_seed/cem_env.json
 .env
 .env.*
 *.log
+**/*.agekey
+**/*.tar.gz.age

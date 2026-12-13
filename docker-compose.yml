@@ -1,6 +1,5 @@
 services:
   ydcloud-platform:
-    build: .
     image: ${YD_IMAGE:-ydcloud-platform:latest}
     container_name: ydcloud-platform
     restart: unless-stopped
@@ -31,12 +30,8 @@ services:
       YD_TLS_AUTH_BACKOFF_BASE: "120"
       RUST_LOG: info
     healthcheck:
-      test:
-        - CMD
-        - python3
-        - -c
-        - "import urllib.request; urllib.request.urlopen('http://127.0.0.1:55088/api/health', timeout=3)"
-      interval: 30s
+      test: ["CMD", "ydcloud-platform", "--healthcheck"]
+      interval: 60s
       timeout: 5s
       start_period: 20s
       retries: 3

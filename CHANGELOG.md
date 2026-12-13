@@ -1,5 +1,23 @@
 # Changelog
 
+## v1.0.1 — 2026-12-13
+
+### Fixed
+
+- Share one Python worker across scheduled checks and read-only status requests.
+  Retire it after 90 idle seconds and discard interrupted requests.
+- Schedule checks from completion time and wake on configuration changes.
+  Stop the desktop holder when an account is disabled.
+- Reduce status writes, group consecutive successful heartbeats and keep
+  individual warnings and failures. Stop polling hidden or offline pages.
+- Replace Python container health probes with the Rust health check.
+
+### Release automation
+
+- Run Rust, protocol and frontend checks on the dedicated builder. Clean up
+  temporary build resources and publish versioned and latest tags to the
+  designated private Docker Hub repository.
+
 ## v1.0.0 — 2026-12-12
 
 ### Fixed
