@@ -4,7 +4,7 @@
 
 - Cargo 版本 `MAJOR.MINOR.PATCH` 对应 GitHub 标签 `vMAJOR.MINOR.PATCH`。
 - Docker Hub 固定使用私有仓库 `docker.io/sdars666/aurora-vault`。
-- 标签由原镜像名和原标签组成。本次使用 `ydcloud-platform-1.0.1` 和
+- 标签由原镜像名和原标签组成。本次使用 `ydcloud-platform-1.0.2` 和
   `ydcloud-platform-latest`，两者指向同一镜像摘要。
 
 ## 在专用编译机构建
@@ -46,7 +46,7 @@ python3 scripts/protocol-healthcheck.py --min-uptime 600  # 部署机
 脚本从 Cargo 读取版本，将当前提交写入镜像标签，并在退出时清理本次临时标签。
 
 ```bash
-VERSION=1.0.1 PUSH=1 scripts/release.sh
+VERSION=1.0.2 PUSH=1 scripts/release.sh
 ```
 
 脚本会拒绝以下情况：

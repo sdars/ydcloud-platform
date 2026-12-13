@@ -14,6 +14,8 @@ import traceback
 from pathlib import Path
 from typing import Any
 
+from requests.exceptions import RequestException
+
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
@@ -247,6 +249,29 @@ def _post_session_status_with_retry(transport, payload: dict[str, Any], attempts
             return response, getattr(rr, "status_code", 0)
         time.sleep(0.75 * (index + 1))
     return response, 0
+
+
+class HolderDisconnectedDuringReport(RuntimeError):
+    """Keep the old ID so recovery can release it before registering again."""
+
+
+def _report_active_session(transport, state: SessionState, connect_id: str, *, holder_account: str | None = None):
+    """A failed status POST does not invalidate a confirmed connection."""
+    payload = session_status_payload(
+        connect_status_items=[connect_item(connect_id, True)],
+        login_status="1",
+        login_uid=state.server_login_uid,
+        state=state,
+    )
+    try:
+        return _post_session_status_with_retry(transport, payload)
+    except (RequestException, TimeoutError, ConnectionError) as exc:
+        # The holder can exit while a read is blocked. Let the existing
+        # desktop recovery path handle an actual disconnect.
+        if holder_account is not None and not desktop_status_live(public_desktop_status(holder_account)):
+            raise HolderDisconnectedDuringReport("状态上报期间桌面连接已断开") from exc
+        # Never include a signed URL or the raw exception in job history.
+        return {"message": f"CEM 状态上报暂不可用 ({type(exc).__name__})"}, 0
 
 
 def _release_control_session(transport, state: SessionState, connect_id: str | None):
@@ -577,15 +602,7 @@ def cmd_ensure_connected(args: argparse.Namespace) -> None:
     control_ok = True
     control_message = ""
     if result.connected and result.connect_id:
-        resp, _ = _post_session_status_with_retry(
-            transport,
-            session_status_payload(
-                connect_status_items=[connect_item(result.connect_id, True)],
-                login_status="1",
-                login_uid=client.state.server_login_uid,
-                state=client.state,
-            ),
-        )
+        resp, _ = _report_active_session(transport, client.state, result.connect_id)
         control_ok = is_ok(resp)
         control_message = response_message(resp) if not control_ok else ""
     save_all(store, args.account_id, account, device, client.state)
@@ -713,14 +730,8 @@ def cmd_keepalive_tick(args: argparse.Namespace) -> None:
         # 周期模式：为避免云电脑停在登录认证，同样保持连接/桌面会话。
         if client.state.last_connect_id and mode == "persistent":
             if live_before:
-                resp, control_http_status = _post_session_status_with_retry(
-                    transport,
-                    session_status_payload(
-                        connect_status_items=[connect_item(client.state.last_connect_id, True)],
-                        login_status="1",
-                        login_uid=client.state.server_login_uid,
-                        state=client.state,
-                    ),
+                resp, control_http_status = _report_active_session(
+                    transport, client.state, client.state.last_connect_id, holder_account=args.account_id,
                 )
                 control_ok = is_ok(resp) if isinstance(resp, dict) else False
                 warning = "" if control_ok else (
@@ -766,14 +777,8 @@ def cmd_keepalive_tick(args: argparse.Namespace) -> None:
         control_http_status = 0
 
         if result.connected and result.connect_id and desktop_ok:
-            resp, control_http_status = _post_session_status_with_retry(
-                transport,
-                session_status_payload(
-                    connect_status_items=[connect_item(result.connect_id, True)],
-                    login_status="1",
-                    login_uid=client.state.server_login_uid,
-                    state=client.state,
-                ),
+            resp, control_http_status = _report_active_session(
+                transport, client.state, result.connect_id, holder_account=args.account_id,
             )
             control_ok = is_ok(resp)
             control_message = response_message(resp) if not control_ok else ""
@@ -846,8 +851,9 @@ def cmd_keepalive_tick(args: argparse.Namespace) -> None:
             "retry_after": retry_after,
         }, message)
     except Exception as exc:
-        client.state.last_connect_id = None
-        client.state.client_connect_id = None
+        if not isinstance(exc, HolderDisconnectedDuringReport):
+            client.state.last_connect_id = None
+            client.state.client_connect_id = None
         failure = _record_desktop_failure(
             client.state,
             desktop,
@@ -863,7 +869,7 @@ def cmd_keepalive_tick(args: argparse.Namespace) -> None:
             "desktop": public_desktop_status(args.account_id),
             "failure": failure,
             "retry_after": retry_after,
-        }, str(exc))
+        }, str(redact(str(exc))))
 
 
 def cmd_update_account(args: argparse.Namespace) -> None:

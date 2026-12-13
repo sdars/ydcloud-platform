@@ -69,7 +69,14 @@ class CemHttpTransport:
         last_exc: Exception | None = None
         signed_path = ""
         req_body: Mapping[str, Any] = build_encrypted_post_body(data, self.env.key_pair()) if encrypt else data
-        for attempt in range(self.retries + 1):
+        # The scheduler will send the next heartbeat. Replaying a timed-out
+        # report here can block the shared worker for several intervals.
+        heartbeat = path == UPDATE_SESSION_STATUS_PATH and any(
+            isinstance(item, Mapping) and item.get("connectStatus") is True
+            for item in data.get("connectList") or ()
+        )
+        retries = 0 if heartbeat else self.retries
+        for attempt in range(retries + 1):
             signed_path = build_signed_path("POST", path, access_key=self.env.access_key, signature_secret=self.env.signature_secret)
             url = self.env.base_url.rstrip("/") + signed_path
             try:
@@ -77,7 +84,7 @@ class CemHttpTransport:
                 break
             except requests.RequestException as exc:
                 last_exc = exc
-                if attempt >= self.retries:
+                if attempt >= retries:
                     self._write_error_log(path, signed_path, data, exc)
                     raise
                 time.sleep(self.retry_backoff * (attempt + 1))
@@ -126,7 +133,7 @@ class CemHttpTransport:
             "path": path,
             "signedPath": redact(signed_path),
             "request": redact(dict(request)),
-            "error": {"type": type(exc).__name__, "message": str(exc)},
+            "error": {"type": type(exc).__name__, "message": redact(str(exc))},
         }
         (self.log_dir / self._log_name(path, suffix="error")).write_text(
             json.dumps(record, ensure_ascii=False, indent=2), encoding="utf-8"

@@ -62,7 +62,7 @@ docker compose up -d --no-build --pull never
 已有私有仓库读取权限时，可直接拉取固定版本。
 
 ```bash
-export YD_IMAGE=docker.io/sdars666/aurora-vault:ydcloud-platform-1.0.1
+export YD_IMAGE=docker.io/sdars666/aurora-vault:ydcloud-platform-1.0.2
 docker pull "$YD_IMAGE"
 ```
 
@@ -80,7 +80,7 @@ docker pull "$YD_IMAGE"
 登录有推送权限的账号。构建、测试与镜像推送使用专用编译机。
 
 ```bash
-VERSION=1.0.1 PUSH=1 scripts/release.sh
+VERSION=1.0.2 PUSH=1 scripts/release.sh
 ```
 
 发布门禁会运行协议测试、前端类型检查与构建、Rust 测试与构建、Compose 校验、本地凭据扫描，

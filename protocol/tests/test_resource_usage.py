@@ -9,7 +9,9 @@ import threading
 import unittest
 from contextlib import redirect_stdout
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
+
+from requests.exceptions import ReadTimeout
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path[:0] = [str(ROOT), str(ROOT / "bridge")]
@@ -79,6 +81,105 @@ class WorkerTests(unittest.TestCase):
         with patch("requests.Session.close", autospec=True) as close, self.assertRaises(FileNotFoundError):
             self.run_request("keepalive-tick", account_id="missing")
         close.assert_called_once()
+
+    def _registered(self):
+        self.account.mode = "persistent"
+        self.store.save_account(self.account)
+        self.store.save_state("sample", SessionState(
+            access_token="sample", last_connect_id="confirmed", client_connect_id="local"
+        ))
+
+    def test_status_timeout_keeps_live_registration_and_does_not_reconnect(self):
+        self._registered()
+        live = {"connected": True, "main_linked": True}
+        with patch.object(bridge, "public_desktop_status", return_value=live), patch.object(
+            bridge, "_post_session_status_with_retry",
+            side_effect=[ReadTimeout("private diagnostic"), ({"code": 200}, 200)],
+        ) as report, patch.object(CloudPcRunner, "connect_once") as connect:
+            first = self.run_request("keepalive-tick")
+            self.assertTrue(first["ok"])
+            self.assertEqual(first["data"]["action"], "heartbeat")
+            self.assertFalse(first["data"]["control_ok"])
+            self.assertEqual(first["data"]["control_http_status"], 0)
+            self.assertIn("ReadTimeout", first["data"]["warning"])
+            self.assertNotIn("private diagnostic", str(first))
+            state = self.store.load_state("sample")
+            self.assertEqual((state.last_connect_id, state.client_connect_id), ("confirmed", "local"))
+            self.assertEqual(state.desktop_fail_streak, 0)
+            second = self.run_request("keepalive-tick")
+            self.assertTrue(second["data"]["control_ok"])
+            self.assertEqual(second["data"]["connect_id"], "confirmed")
+            self.assertEqual(report.call_count, 2)
+            connect.assert_not_called()
+
+    def test_timeout_after_successful_registration_keeps_new_id(self):
+        self._registered()
+        self.store.save_state("sample", SessionState(access_token="sample"))
+        def connect(runner):
+            runner.state.last_connect_id = "new-id"
+            return Mock(connected=True, connect_id="new-id", preconnect=None)
+        with patch.object(bridge, "public_desktop_status", return_value={"connected": True, "auth_complete": True}), patch.object(
+            CloudPcRunner, "connect_once", autospec=True, side_effect=connect
+        ) as start, patch.object(bridge, "_post_session_status_with_retry", side_effect=TimeoutError):
+            first = self.run_request("keepalive-tick")
+            self.assertTrue(first["ok"])
+            self.assertFalse(first["data"]["control_ok"])
+            self.assertEqual(first["data"]["action"], "connect_hold")
+            second = self.run_request("keepalive-tick")
+            self.assertEqual(second["data"]["action"], "heartbeat")
+            self.assertEqual(second["data"]["connect_id"], "new-id")
+            start.assert_called_once()
+
+    def test_holder_disconnect_during_report_still_triggers_recovery(self):
+        self._registered()
+        live = {"connected": True, "main_linked": True}
+        dead = {"connected": False, "main_linked": True}
+        with patch.object(bridge, "public_desktop_status", side_effect=[live, dead, dead, dead]), patch.object(
+            bridge, "_post_session_status_with_retry", side_effect=ReadTimeout("timeout")
+        ):
+            response = self.run_request("keepalive-tick")
+        self.assertFalse(response["ok"])
+        self.assertGreater(response["data"]["retry_after"], 0)
+        state = self.store.load_state("sample")
+        self.assertEqual(state.desktop_fail_streak, 1)
+        self.assertEqual(state.last_connect_id, "confirmed")
+        with patch.object(bridge, "public_desktop_status", return_value=dead), patch.object(
+            bridge, "_release_control_session", return_value=({"code": 200}, 200)
+        ) as release, patch.object(CloudPcRunner, "connect_once", side_effect=TimeoutError) as connect:
+            deferred = self.run_request("keepalive-tick")
+            self.assertEqual(deferred["data"]["action"], "recovery_backoff")
+            release.assert_not_called()
+            connect.assert_not_called()
+            state.desktop_retry_at = 0
+            self.store.save_state("sample", state)
+            self.run_request("keepalive-tick")
+            release.assert_called_once()
+            self.assertEqual(release.call_args.args[2], "confirmed")
+            connect.assert_called_once()
+
+    def test_live_report_has_one_network_attempt_but_release_retains_retry_budget(self):
+        transport = CemHttpTransport(bridge.load_env(self.secrets), retries=2, retry_backoff=0)
+        self.addCleanup(transport.session.close)
+        with patch.object(transport.session, "post", side_effect=ReadTimeout) as post:
+            for connected, expected in [(True, 1), (False, 3)]:
+                post.reset_mock()
+                payload = {"connectList": [bridge.connect_item("id", connected)]}
+                with self.assertRaises(ReadTimeout):
+                    transport.post(bridge.UPDATE_SESSION_STATUS_PATH, payload, encrypt=False)
+                self.assertEqual(post.call_count, expected)
+
+    def test_standalone_status_timeout_preserves_id_and_backoff(self):
+        state = SessionState(last_connect_id="existing", client_connect_id="client")
+        self.account.interval_seconds = 1
+        transport = Mock()
+        transport.post.side_effect = ReadTimeout
+        runner = CloudPcRunner(transport, self.account, state)
+        with patch.object(runner, "connect_once") as connect, patch("ydcloudpc.scheduler.time.sleep") as wait:
+            runner.persistent(loops=3)
+        connect.assert_not_called()
+        self.assertEqual(transport.post.call_count, 3)
+        self.assertEqual([call.args[0] for call in wait.call_args_list], [5, 10])
+        self.assertEqual((state.last_connect_id, state.client_connect_id), ("existing", "client"))
 
     def test_settings_are_synced_in_one_local_request(self):
         self.secrets.unlink()
