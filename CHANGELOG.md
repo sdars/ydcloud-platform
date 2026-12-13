@@ -1,5 +1,14 @@
 # Changelog
 
+## v1.0.2 — 2026-12-13
+
+### Fixed
+
+- Keep a confirmed desktop registration when a status report times out.
+  Record a warning and let the next scheduled heartbeat retry the report.
+- Recheck the holder after a transport error. If the desktop disconnected,
+  observe the recovery delay and release the stale registration before reconnecting.
+
 ## v1.0.1 — 2026-12-13
 
 ### Fixed

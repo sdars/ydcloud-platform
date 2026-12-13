@@ -138,10 +138,12 @@ class CloudPcRunner:
                             state=self.state,
                         )
                         self.transport.post(UPDATE_SESSION_STATUS_PATH, req)
-            except Exception:
-                # A fast local failure must not spin through the reconnect loop.
-                self.state.last_connect_id = None
-                self.state.client_connect_id = None
+            except Exception as exc:
+                # Network errors on an established status report do not
+                # invalidate the registration. Keep pacing both failure paths.
+                if not (self.state.last_connect_id and isinstance(exc, OSError)):
+                    self.state.last_connect_id = None
+                    self.state.client_connect_id = None
                 failures = min(8, failures + 1)
             else:
                 failures = 0

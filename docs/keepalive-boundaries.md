@@ -29,7 +29,9 @@ TypeError: Object of type bytes is not JSON serializable
 5. 启动等待以“桌面实际 live”或“holder 进程退出”为结束条件，不能因为一次
    瞬时 `starting=false` 就提前判定失败。
 6. CEM 的 `updateSessionStatus` 是独立的状态上报接口。它返回临时 5xx / `EXCEPTION`
-   时会做短重试；若 CAG 桌面仍为 live，不会把已建立的桌面会话错误标记为保活失败。
+   时会做短重试。在线上报遇到网络超时时，当前请求结束，等下一轮调度再上报。
+   若桌面仍在线，保留连接标识并记录 `control_ok=false` 告警。若等待期间桌面
+   已断开，则按已有退避规则恢复，下一次注册前先释放旧连接。
 7. TLS 1.3 的 `KeyUpdate` 必须区分双向密钥。服务端发送
    `KeyUpdate(request_update=0)` 时也要更新客户端接收密钥；旧实现只处理
    `request_update=1`，会让下一条记录使用过期密钥并以 `TLS record
