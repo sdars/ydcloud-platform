@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import argparse
+from contextlib import ExitStack, redirect_stdout
+from io import StringIO
 import dataclasses
 import json
 import os
@@ -74,6 +76,8 @@ def build_client(args: argparse.Namespace):
     env = load_env(Path(args.secrets))
     log_dir = Path(args.log_dir) if args.log_dir else None
     transport = CemHttpTransport(env, log_dir=log_dir, timeout=float(args.timeout), retries=2)
+    if getattr(args, "cleanup", None) is not None:
+        args.cleanup.callback(transport.session.close)
     account = store.load_account(args.account_id)
     device = store.load_device(args.account_id)
     state = store.load_state(args.account_id)
@@ -433,7 +437,8 @@ def cmd_discover(args: argparse.Namespace) -> None:
 
 
 def cmd_select_machine(args: argparse.Namespace) -> None:
-    store, client, account, device, state, _ = build_client(args)
+    store = ConfigStore(args.runtime)
+    account = store.load_account(args.account_id)
     if args.machine_id:
         account.machine_id = args.machine_id
     if args.machine_name:
@@ -442,7 +447,7 @@ def cmd_select_machine(args: argparse.Namespace) -> None:
         account.instance_id = args.instance_id
     if args.resource_pool_uid:
         account.resource_pool_uid = args.resource_pool_uid
-    save_all(store, args.account_id, account, device, client.state)
+    store.save_account(account)
     out(True, {"machine_id": account.machine_id, "machine_name": account.machine_name,
                "instance_id": account.instance_id, "resource_pool_uid": account.resource_pool_uid})
 
@@ -456,10 +461,12 @@ def cmd_operate(args: argparse.Namespace) -> None:
 
 
 def cmd_status(args: argparse.Namespace) -> None:
-    store, client, account, device, state, _ = build_client(args)
-    ensure_session_token(client)
-    save_all(store, args.account_id, account, device, client.state)
-    state = client.state
+    # A dashboard refresh must never perform a network operation or rewrite
+    # account state. Login and tick commands already own state transitions.
+    store = ConfigStore(args.runtime, readonly=True)
+    account = store.load_account(args.account_id)
+    device = store.load_device(args.account_id)
+    state = store.load_state(args.account_id)
     info = {
         "account": account.__dict__ if hasattr(account, "__dict__") else account,
         "device": device.to_json(),
@@ -471,7 +478,9 @@ def cmd_status(args: argparse.Namespace) -> None:
             "last_connect_id": state.last_connect_id,
             "client_login_uid": state.client_login_uid,
         },
-        "desktop": public_desktop_status(args.account_id),
+        "desktop": (public_desktop_status(args.account_id)
+                    if (Path(args.runtime) / "desktop_holder" / "status.json").is_file()
+                    else {"connected": False}),
     }
     # dataclasses may not serialize cleanly
     if hasattr(account, "account_id"):
@@ -622,12 +631,26 @@ def cmd_stop_session(args: argparse.Namespace) -> None:
     }, "")
 
 
+def apply_settings(account: AccountConfig, args: argparse.Namespace) -> None:
+    # Apply the control plane's current settings in the same invocation.
+    # Standalone CLI callers continue to use their saved configuration.
+    settings = getattr(args, "settings", None)
+    if settings:
+        account.mode = settings["mode"]
+        account.interval_seconds = max(5, int(settings["interval_seconds"]))
+        if settings.get("machine_id"):
+            for key in ("machine_id", "machine_name", "instance_id", "resource_pool_uid"):
+                if settings.get(key):
+                    setattr(account, key, settings[key])
+
+
 def cmd_keepalive_tick(args: argparse.Namespace) -> None:
     store, client, account, device, state, transport = build_client(args)
+    apply_settings(account, args)
     ensure_session_token(client)
     if not client.state.access_token:
         save_all(store, args.account_id, account, device, client.state)
-        out(False, message="未登录")
+        out(False, {"needs_login": True}, "未登录")
         return
 
     mode = (account.mode or "periodic").lower()
@@ -844,14 +867,17 @@ def cmd_keepalive_tick(args: argparse.Namespace) -> None:
 
 
 def cmd_update_account(args: argparse.Namespace) -> None:
-    store, client, account, device, state, _ = build_client(args)
-    if args.mode:
+    store = ConfigStore(args.runtime)
+    account = store.load_account(args.account_id)
+    if getattr(args, "settings", None):
+        apply_settings(account, args)
+    elif args.mode:
         account.mode = args.mode
-    if args.interval:
+    if getattr(args, "interval", None):
         account.interval_seconds = int(args.interval)
-    if args.auth_type:
+    if getattr(args, "auth_type", None):
         account.auth_type = args.auth_type
-    save_all(store, args.account_id, account, device, client.state)
+    store.save_account(account)
     out(True, {"mode": account.mode, "interval_seconds": account.interval_seconds, "auth_type": account.auth_type})
 
 
@@ -883,7 +909,44 @@ def cmd_logout(args: argparse.Namespace) -> None:
     out(True, {"logged_out": True})
 
 
+def worker_request(line: str, secrets: str) -> None:
+    # Only these fixed operations can use the shared interpreter. Each
+    # request reloads its own account, transport and log destination.
+    request = json.loads(line)
+    command = {"status": cmd_status, "keepalive-tick": cmd_keepalive_tick,
+               "update-account": cmd_update_account}[request["command"]]
+    response = StringIO()
+    with redirect_stdout(response), ExitStack() as cleanup:
+        args = argparse.Namespace(
+            account_id=request["account_id"], runtime=request["runtime"], secrets=secrets,
+            log_dir=request.get("log_dir"), timeout=25, settings=request.get("settings"),
+            cleanup=cleanup,
+        )
+        command(args)
+    # Commit exactly one reply only after request-specific cleanup succeeds.
+    lines = response.getvalue().split("\n")
+    if len(lines) != 2 or lines[1] or not lines[0]:
+        raise ValueError("expected one bridge response")
+    print(lines[0], flush=True)
+
+
+def run_worker(secrets: str) -> int:
+    import signal
+
+    # Detached desktop holders can exit while we are blocked on stdin.
+    # Let the kernel reap them even if there is no subsequent request.
+    signal.signal(signal.SIGCHLD, signal.SIG_IGN)
+    for line in sys.stdin:
+        try:
+            worker_request(line, secrets)
+        except Exception as exc:
+            out(False, message=str(exc))
+    return 0
+
+
 def main() -> int:
+    if sys.argv[1:2] == ["--worker"]:
+        return run_worker(sys.argv[2])
     parser = argparse.ArgumentParser()
     parser.add_argument("--runtime", required=True)
     parser.add_argument("--secrets", required=True)

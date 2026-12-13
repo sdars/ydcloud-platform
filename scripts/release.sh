@@ -1,37 +1,46 @@
 #!/usr/bin/env bash
+# Compile and test on the SSH builder. Only the local Docker CLI handles registry credentials.
 set -euo pipefail
-
-ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-cd "$ROOT"
-
-VERSION="${VERSION:-1.0.0}"
-DOCKERHUB_USER="${DOCKERHUB_USER:-sdars666}"
-DOCKERHUB_REPO="${DOCKERHUB_REPO:-ydcloud-platform}"
-IMAGE="${DOCKERHUB_USER}/${DOCKERHUB_REPO}"
-PUSH="${PUSH:-0}"
-
-if [[ ! "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
-  echo "VERSION must look like 1.2.3" >&2
-  exit 2
+cd "$(dirname "$0")/.."
+: "${YD_BUILD_HOST:?Set YD_BUILD_HOST to the dedicated SSH builder}"
+version="$(awk -F '"' '/^version = / {print $2; exit}' backend/Cargo.toml)"
+if [[ "$version" != "${VERSION:-$version}" || ! "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+    echo "VERSION must match the package version in backend/Cargo.toml" >&2
+    exit 2
 fi
-
-scripts/verify.sh
-
-echo "building ${IMAGE}:${VERSION}"
-docker build --build-arg "VERSION=${VERSION}" -t "${IMAGE}:${VERSION}" -t "${IMAGE}:latest" .
-
-echo "verifying image has no embedded credentials"
-docker run --rm --entrypoint sh "${IMAGE}:${VERSION}" -c \
-  'test ! -f /app/protocol/secrets_seed/cem_env.json && cd /app/protocol && python -m unittest discover -s tests -p "test_*.py"'
-if docker image inspect "${IMAGE}:${VERSION}" --format '{{json .Config.Env}}' | grep -q 'ADMIN_PASSWORD'; then
-  echo "refusing to continue: image config contains ADMIN_PASSWORD" >&2
-  exit 1
+if [[ "${PUSH:-0}" != 1 ]]; then
+    exec scripts/remote-build.sh --load
 fi
+python3 -B scripts/check_repo_secrets.py
 
-if [[ "$PUSH" == "1" ]]; then
-  docker push "${IMAGE}:${VERSION}"
-  docker push "${IMAGE}:latest"
-  echo "published ${IMAGE}:${VERSION} and ${IMAGE}:latest"
-else
-  echo "built locally; set PUSH=1 to publish"
-fi
+readonly repository=docker.io/sdars666/aurora-vault
+readonly tags=("ydcloud-platform-$version" "ydcloud-platform-latest")
+engine=(docker --host "ssh://$YD_BUILD_HOST")
+"${engine[@]}" version --format '{{.Server.Version}}' >/dev/null
+result="$(scripts/remote-build.sh --stage)"
+candidate="${result##* }"
+[[ "$candidate" =~ ^ydcloud-platform:yd-build-[a-z0-9]{8}$ ]] || exit 1
+cleanup_tags=("$candidate")
+cleanup_release() {
+    local status=$?
+    trap - EXIT
+    "${engine[@]}" image rm --no-prune "${cleanup_tags[@]}" >/dev/null || status=1
+    exit "$status"
+}
+trap cleanup_release EXIT
+trap 'exit 130' INT TERM HUP
+label_version="$("${engine[@]}" image inspect --format '{{index .Config.Labels "org.opencontainers.image.version"}}' "$candidate")"
+label_revision="$("${engine[@]}" image inspect --format '{{index .Config.Labels "org.opencontainers.image.revision"}}' "$candidate")"
+[[ "$label_version" == "$version" && "$label_revision" == "$(git rev-parse HEAD)" ]] || exit 1
+for tag in "${tags[@]}"; do
+    if "${engine[@]}" image inspect "$repository:$tag" >/dev/null 2>&1; then
+        echo "Builder already has $repository:$tag. Preserving that image." >&2
+        exit 1
+    fi
+done
+for tag in "${tags[@]}"; do
+    ref="$repository:$tag"
+    "${engine[@]}" tag "$candidate" "$ref"
+    cleanup_tags+=("$ref")
+    "${engine[@]}" push "$ref"
+done

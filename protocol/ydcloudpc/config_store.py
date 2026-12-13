@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import os
+import tempfile
 from pathlib import Path
 from typing import Any
 
@@ -9,32 +10,43 @@ from .models import AccountConfig, DeviceProfile, SessionState
 
 
 class ConfigStore:
-    def __init__(self, root: str | Path):
+    def __init__(self, root: str | Path, *, readonly: bool = False):
         self.root = Path(root)
         self.accounts_dir = self.root / "accounts"
         self.devices_dir = self.root / "devices"
         self.state_dir = self.root / "state"
         self.secrets_dir = self.root / "secrets"
+        self.readonly = readonly
+        if readonly:
+            return
         for d in (self.accounts_dir, self.devices_dir, self.state_dir, self.secrets_dir):
-            d.mkdir(parents=True, exist_ok=True)
+            if not d.is_dir():
+                d.mkdir(mode=0o700, parents=True, exist_ok=True)
             try:
-                d.chmod(0o700)
+                if d.stat().st_mode & 0o777 != 0o700:
+                    d.chmod(0o700)
             except OSError:
                 pass
 
-    @staticmethod
-    def _write_private(path: Path, data: dict[str, Any]) -> None:
-        tmp = path.with_suffix(path.suffix + ".tmp")
-        tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+    def _write_private(self, path: Path, data: dict[str, Any]) -> None:
+        if self.readonly:
+            raise PermissionError("read-only configuration")
+        encoded = json.dumps(data, ensure_ascii=False, indent=2).encode("utf-8")
         try:
-            os.chmod(tmp, 0o600)
-        except OSError:
+            if path.read_bytes() == encoded:
+                if path.stat().st_mode & 0o777 != 0o600:
+                    path.chmod(0o600)
+                return
+        except FileNotFoundError:
             pass
-        tmp.replace(path)
+        # Concurrent updates must never share a .tmp file.
+        fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=path.name + ".")
         try:
-            path.chmod(0o600)
-        except OSError:
-            pass
+            with os.fdopen(fd, "wb") as f:
+                f.write(encoded)
+            os.replace(tmp, path)
+        finally:
+            Path(tmp).unlink(missing_ok=True)
 
     def _json_path(self, folder: Path, account_id: str) -> Path:
         safe = "".join(c for c in account_id if c.isalnum() or c in "._-") or "account"
@@ -58,7 +70,8 @@ class ConfigStore:
         if p.exists():
             return DeviceProfile.from_json(json.loads(p.read_text(encoding="utf-8")))
         dev = DeviceProfile.stable_for_account(account_id)
-        self._write_private(p, dev.to_json())
+        if not self.readonly:
+            self._write_private(p, dev.to_json())
         return dev
 
     def load_state(self, account_id: str) -> SessionState:
@@ -66,7 +79,8 @@ class ConfigStore:
         if p.exists():
             return SessionState.from_json(json.loads(p.read_text(encoding="utf-8")))
         st = SessionState()
-        self.save_state(account_id, st)
+        if not self.readonly:
+            self.save_state(account_id, st)
         return st
 
     def save_state(self, account_id: str, state: SessionState) -> None:

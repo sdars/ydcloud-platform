@@ -136,6 +136,9 @@ impl Db {
                 detail TEXT NOT NULL,
                 created_at TEXT NOT NULL
             );
+            CREATE INDEX IF NOT EXISTS job_logs_recent ON job_logs(created_at DESC);
+            CREATE INDEX IF NOT EXISTS job_logs_account ON job_logs(account_id, created_at DESC);
+            CREATE INDEX IF NOT EXISTS job_logs_tenant ON job_logs(tenant_id, created_at DESC);
             CREATE TABLE IF NOT EXISTS settings (
                 key TEXT PRIMARY KEY,
                 value TEXT NOT NULL
@@ -147,10 +150,6 @@ impl Db {
             data_dir,
         };
         Ok(db)
-    }
-
-    pub fn data_dir(&self) -> &Path {
-        &self.data_dir
     }
 
     pub fn ensure_admin(&self, username: &str, password: &str) -> Result<()> {
@@ -430,6 +429,13 @@ impl Db {
         Ok(out)
     }
 
+    pub fn enabled_account_ids(&self) -> Result<std::collections::BTreeSet<String>> {
+        let conn = self.conn.lock().map_err(|_| anyhow!("db lock"))?;
+        let mut stmt = conn.prepare_cached("SELECT id FROM cloud_accounts WHERE enabled=1")?;
+        let ids = stmt.query_map([], |row| row.get(0))?.collect::<rusqlite::Result<_>>()?;
+        Ok(ids)
+    }
+
     pub fn update_cloud_account(
         &self,
         id: &str,
@@ -448,7 +454,8 @@ impl Db {
         last_run_at: Option<Option<&str>>,
         connect_id: Option<Option<&str>>,
     ) -> Result<CloudAccount> {
-        let conn = self.conn.lock().map_err(|_| anyhow!("db lock"))?;
+        let mut guard = self.conn.lock().map_err(|_| anyhow!("db lock"))?;
+        let conn = guard.transaction()?;
         let now = Utc::now().to_rfc3339();
         if let Some(v) = label {
             conn.execute("UPDATE cloud_accounts SET label=?1, updated_at=?2 WHERE id=?3", params![v, now, id])?;
@@ -525,7 +532,8 @@ impl Db {
                 params![v, now, id],
             )?;
         }
-        drop(conn);
+        conn.commit()?;
+        drop(guard);
         self.get_cloud_account(id)?.ok_or_else(|| anyhow!("account not found"))
     }
 
@@ -542,9 +550,42 @@ impl Db {
         action: &str,
         ok: bool,
         message: &str,
-        detail: Value,
+        mut detail: Value,
     ) -> Result<()> {
         let conn = self.conn.lock().map_err(|_| anyhow!("db lock"))?;
+        let now = Utc::now();
+        // Collapse only uninterrupted successes for one account in the same
+        // five-minute window. Preserve all failures, transitions and old rows.
+        if ok && action == "keepalive" && detail["action"] == "heartbeat"
+            && detail["control_ok"] == true && detail["warning"].as_str().unwrap_or("").is_empty()
+        {
+            detail["heartbeat_started_at"] = now.timestamp().into();
+            detail["heartbeat_count"] = 1.into();
+            let previous: Option<(String, String)> = conn.query_row(
+                "SELECT id, detail FROM job_logs WHERE account_id=?1 AND tenant_id=?2
+                 ORDER BY created_at DESC LIMIT 1",
+                params![account_id, tenant_id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            ).optional()?;
+            if let Some((id, value)) = previous {
+                if let Ok(last) = serde_json::from_str::<Value>(&value) {
+                    let start = last["heartbeat_started_at"].as_i64().unwrap_or(0);
+                    if (0..300).contains(&now.timestamp().saturating_sub(start))
+                        && last["connect_id"] == detail["connect_id"]
+                        && last["control_ok"] == true && last["action"] == "heartbeat"
+                    {
+                        detail["heartbeat_started_at"] = start.into();
+                        let count = last["heartbeat_count"].as_u64().unwrap_or(1).saturating_add(1);
+                        detail["heartbeat_count"] = count.into();
+                        conn.execute(
+                            "UPDATE job_logs SET detail=?1, message=?2, created_at=?3 WHERE id=?4",
+                            params![detail.to_string(), format!("{} ×{}", message, count), now.to_rfc3339(), id],
+                        )?;
+                        return Ok(());
+                    }
+                }
+            }
+        }
         conn.execute(
             "INSERT INTO job_logs(id, tenant_id, account_id, action, ok, message, detail, created_at)
              VALUES(?1,?2,?3,?4,?5,?6,?7,?8)",
@@ -556,7 +597,7 @@ impl Db {
                 if ok { 1 } else { 0 },
                 message,
                 detail.to_string(),
-                Utc::now().to_rfc3339()
+                now.to_rfc3339()
             ],
         )?;
         Ok(())

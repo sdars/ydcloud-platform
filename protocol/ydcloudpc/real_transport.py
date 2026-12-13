@@ -4,15 +4,17 @@ import json
 import os
 import time
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Mapping
 
 import requests
 
+from .builders import UPDATE_SESSION_STATUS_PATH
 from .crypto import build_encrypted_post_body, build_signed_path, decode_encrypted_response
 from .env_config import CemEnvironment
 from .redaction import redact
+from .service import is_ok
 
 
 @dataclass
@@ -97,9 +99,13 @@ class CemHttpTransport:
     def _write_log(self, rr: RealResponse) -> None:
         if not self.log_dir:
             return
+        # The scheduler already records success. Keep all failures, but avoid
+        # a new file for every routine acknowledgement.
+        if rr.path == UPDATE_SESSION_STATUS_PATH and rr.status_code == 200 and is_ok(rr.response):
+            return
         self.seq += 1
         record = {
-            "time": datetime.utcnow().isoformat() + "Z",
+            "time": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
             "path": rr.path,
             "signedPath": redact(rr.signed_path),
             "statusCode": rr.status_code,
@@ -116,7 +122,7 @@ class CemHttpTransport:
             return
         self.seq += 1
         record = {
-            "time": datetime.utcnow().isoformat() + "Z",
+            "time": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
             "path": path,
             "signedPath": redact(signed_path),
             "request": redact(dict(request)),
@@ -127,7 +133,7 @@ class CemHttpTransport:
         )
 
     def _log_name(self, path: str, suffix: str | None = None) -> str:
-        ts = datetime.utcnow().strftime("%Y%m%dT%H%M%S%fZ")
+        ts = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
         stem = Path(path).name or "request"
         if suffix:
             stem = f"{stem}_{suffix}"

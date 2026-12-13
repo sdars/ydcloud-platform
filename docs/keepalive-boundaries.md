@@ -24,7 +24,7 @@ TypeError: Object of type bytes is not JSON serializable
    校验进程身份，不能只依赖 `kill -0`。旧 PID 在容器重启或 PID 复用后不会被
    误认成 holder，也不会被误杀。
 4. `start_desktop_session()` 和 `stop_desktop_session()` 使用 per-account 文件锁；
-   Rust 控制面另有进程内 operation lock。调度器与手动 `connect-now` 不会再同时
+   Rust 控制面的调度表使用同一把锁。调度器与手动 `connect-now` 不会再同时
    创建、停止同一个 holder。
 5. 启动等待以“桌面实际 live”或“holder 进程退出”为结束条件，不能因为一次
    瞬时 `starting=false` 就提前判定失败。
@@ -113,7 +113,7 @@ tls_error_kind in {peer_closed_before_server_hello,
 
 ## 回归门禁
 
-`protocol/tests/test_protocol_boundaries.py` 与 `test_recovery.py`（共 35 项）覆盖二进制/非有限值、
+`protocol/tests/test_protocol_boundaries.py` 与 `test_recovery.py` 覆盖二进制/非有限值、
 holder 状态写入、bridge 输出、进程身份、状态上报重试、数据面分类、退避、
 原生 4 字节心跳、单会话 holder、全模式退避、孤儿 TLS 会话静默期、断开静默期、
 TLS 认证失败长退避和“无自动重启路径”断言。Dockerfile 在构建镜像时执行：
@@ -122,5 +122,7 @@ TLS 认证失败长退避和“无自动重启路径”断言。Dockerfile 在�
 cd /app/protocol && python -m unittest discover -s tests -p 'test_*.py'
 ```
 
-任何新增协议字段只要经过状态或 bridge 出口，都必须保持 JSON 可序列化；若新增
-进程/锁/重连路径，应同时补一条边界回归测试。
+`test_resource_usage.py` 覆盖只读状态查询、配置去重、工作进程退出和失败退避。
+`backend/src/resource_tests.rs` 验证调度到期时间、进程复用、并发请求隔离、取消、
+空闲回收及正常心跳的日志汇总。新增协议字段应保持 JSON 可序列化。
+新增进程、锁或重连路径时应补充相应回归测试。

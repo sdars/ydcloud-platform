@@ -23,6 +23,8 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
+      - run: cargo test --release --locked
+        working-directory: backend
       - run: cargo build --release --locked
         working-directory: backend
 
@@ -38,6 +40,8 @@ jobs:
       - run: npm ci --no-audit --no-fund
         working-directory: frontend
       - run: npm run typecheck
+        working-directory: frontend
+      - run: node --experimental-strip-types tests/poll.mjs
         working-directory: frontend
       - run: npm run generate
         working-directory: frontend

@@ -45,7 +45,8 @@ chmod 600 data/proxy.env data/secrets/cem_env.json
 # 编辑 data/proxy.env，设置 ADMIN_USERNAME / ADMIN_PASSWORD
 # 编辑 data/secrets/cem_env.json，填入自己的 CEM 凭据
 
-docker compose up -d --build
+# 先导入编译机验证过的镜像，并将 YD_IMAGE 设为该镜像的标签
+docker compose up -d --no-build --pull never
 ```
 
 访问 `http://<host>:55088`。`ADMIN_PASSWORD` 未设置时后端会拒绝启动；管理密码、
@@ -53,8 +54,16 @@ docker compose up -d --build
 
 ## Docker
 
+部署机只运行已验证的镜像。设置 `YD_BUILD_HOST` 为专用编译机的 SSH 地址后，
+可用 `scripts/remote-build.sh` 远程构建并导入候选镜像。脚本不会切换线上服务。
+单独执行验证用 `scripts/remote-build.sh --verify-only`。参见
+[部署与资源检查](docs/release-process.md)。
+
+已有私有仓库读取权限时，可直接拉取固定版本。
+
 ```bash
-docker pull sdars666/ydcloud-platform:latest
+export YD_IMAGE=docker.io/sdars666/aurora-vault:ydcloud-platform-1.0.1
+docker pull "$YD_IMAGE"
 ```
 
 运行镜像时仍需挂载 `/data`，其中至少包含：
@@ -67,12 +76,14 @@ docker pull sdars666/ydcloud-platform:latest
 
 ## 发布
 
+在与 `main` 同步的干净工作树中设置 `YD_BUILD_HOST`，并通过本机 Docker CLI
+登录有推送权限的账号。构建、测试与镜像推送使用专用编译机。
+
 ```bash
-scripts/verify.sh
-VERSION=1.0.0 PUSH=1 scripts/release.sh
+VERSION=1.0.1 PUSH=1 scripts/release.sh
 ```
 
-发布门禁会运行协议测试、前端类型检查/构建、Rust 构建、compose 校验、本地凭据扫描，
+发布门禁会运行协议测试、前端类型检查与构建、Rust 测试与构建、Compose 校验、本地凭据扫描，
 并检查镜像内没有 `cem_env.json` 或 `ADMIN_PASSWORD` 环境变量。详细步骤见
 [发布与回滚流程](docs/release-process.md)。
 
@@ -94,12 +105,12 @@ docker inspect ydcloud-platform --format 'RestartCount={{.RestartCount}}'
 - [前端 API 合同](docs/frontend-api-contract.md)
 - [发布与回滚流程](docs/release-process.md)
 
-## 开发与测试
+## 开发与测试（在编译机执行）
 
 ```bash
 cd protocol && python3 -m unittest discover -s tests -p 'test_*.py'
 cd frontend && npm ci && npm run typecheck && npm run generate
-cd backend && cargo build --release --locked
+cd backend && cargo test --release --locked && cargo build --release --locked
 ```
 
 GitHub Actions 对 PR 和 `main` 执行同样的三组门禁。
