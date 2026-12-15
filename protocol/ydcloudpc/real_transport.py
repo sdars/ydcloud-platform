@@ -10,11 +10,20 @@ from typing import Any, Mapping
 
 import requests
 
-from .builders import UPDATE_SESSION_STATUS_PATH
+from .builders import (LOGIN_VERIFY_PATH, MACHINE_CONNECT_PATH, SEND_VERIFY_SMS_PATH, TRUST_DEVICE_PATH,
+                       UPDATE_SESSION_STATUS_PATH, VERIFY_SMS_PATH, VERIFY_TWO_FACTOR_SMS_PATH)
 from .crypto import build_encrypted_post_body, build_signed_path, decode_encrypted_response
 from .env_config import CemEnvironment
 from .redaction import redact
-from .service import is_ok
+from .service import (CHECK_USER_PASSWORD_PATH, CHECK_VERIFICATION_CODE_PATH, RESOURCE_OPERATE_PATH,
+                      SET_SHUTDOWN_TIME_PATH, TRANSFER_RESOURCE_PATH, VERIFY_ACCESS_TICKET_PATH, is_ok)
+
+
+_AUTH_PATHS = {LOGIN_VERIFY_PATH, SEND_VERIFY_SMS_PATH, TRUST_DEVICE_PATH, VERIFY_SMS_PATH,
+               VERIFY_TWO_FACTOR_SMS_PATH, VERIFY_ACCESS_TICKET_PATH, CHECK_USER_PASSWORD_PATH,
+               CHECK_VERIFICATION_CODE_PATH}
+_NO_REPLAY = _AUTH_PATHS | {RESOURCE_OPERATE_PATH, SET_SHUTDOWN_TIME_PATH, TRANSFER_RESOURCE_PATH,
+                            MACHINE_CONNECT_PATH}
 
 
 @dataclass
@@ -75,7 +84,7 @@ class CemHttpTransport:
             isinstance(item, Mapping) and item.get("connectStatus") is True
             for item in data.get("connectList") or ()
         )
-        retries = 0 if heartbeat else self.retries
+        retries = 0 if heartbeat or path in _NO_REPLAY else self.retries
         for attempt in range(retries + 1):
             signed_path = build_signed_path("POST", path, access_key=self.env.access_key, signature_secret=self.env.signature_secret)
             url = self.env.base_url.rstrip("/") + signed_path
@@ -85,7 +94,7 @@ class CemHttpTransport:
             except requests.RequestException as exc:
                 last_exc = exc
                 if attempt >= retries:
-                    self._write_error_log(path, signed_path, data, exc)
+                    self._write_error_log(path, exc)
                     raise
                 time.sleep(self.retry_backoff * (attempt + 1))
         else:  # pragma: no cover - loop either breaks or raises.
@@ -97,7 +106,10 @@ class CemHttpTransport:
             parsed = resp.json()
         except Exception:
             parsed = {"rawText": resp.text}
-        if decrypt and isinstance(parsed, dict) and "params" in parsed:
+        if resp.status_code == 401:
+            # Some gateways return an empty body or HTML on denial.
+            parsed = {"errorCode": 401, "errorMessage": "云账号登录已失效"}
+        elif decrypt and isinstance(parsed, dict) and "params" in parsed:
             parsed = decode_encrypted_response(parsed, self.env.key_pair())
         rr = RealResponse(path=path, signed_path=signed_path, status_code=resp.status_code, request=data, response=parsed, headers=dict(resp.headers))
         self._write_log(rr)
@@ -114,26 +126,27 @@ class CemHttpTransport:
         record = {
             "time": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
             "path": rr.path,
-            "signedPath": redact(rr.signed_path),
             "statusCode": rr.status_code,
-            "request": redact(dict(rr.request)),
-            "response": redact(rr.response),
-            "headers": redact(dict(rr.headers)),
         }
+        if rr.path in _AUTH_PATHS:
+            record["ok"] = is_ok(rr.response)
+            if isinstance(rr.response, dict):
+                record["errorCode"] = rr.response.get("errorCode")
+        else:
+            record["request"] = redact(dict(rr.request))
+            record["response"] = redact(rr.response)
         (self.log_dir / self._log_name(rr.path)).write_text(
             json.dumps(record, ensure_ascii=False, indent=2), encoding="utf-8"
         )
 
-    def _write_error_log(self, path: str, signed_path: str, request: Mapping[str, Any], exc: Exception) -> None:
+    def _write_error_log(self, path: str, exc: Exception) -> None:
         if not self.log_dir:
             return
         self.seq += 1
         record = {
             "time": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
             "path": path,
-            "signedPath": redact(signed_path),
-            "request": redact(dict(request)),
-            "error": {"type": type(exc).__name__, "message": redact(str(exc))},
+            "error": {"type": type(exc).__name__},
         }
         (self.log_dir / self._log_name(path, suffix="error")).write_text(
             json.dumps(record, ensure_ascii=False, indent=2), encoding="utf-8"

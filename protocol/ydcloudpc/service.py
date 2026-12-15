@@ -48,6 +48,62 @@ TRANSFER_RESOURCE_PATH = "/api/cem/gateway/outer/cem-webapi/resource/transferRes
 SET_SHUTDOWN_TIME_PATH = "/api/cem/gateway/outer/cem-webapi/user/setShutDownTime"
 
 
+class AuthenticationRequired(RuntimeError):
+    """The provider explicitly rejected the current authentication."""
+
+    def __init__(self, message="请重新登录", *, allow_exchange=False):
+        super().__init__(message)
+        self.allow_exchange = allow_exchange
+
+
+def auth_denied(response: Any) -> bool:
+    if not isinstance(response, Mapping):
+        return False
+    if any(str(response.get(key, '')).strip() in ('401', '30002009') for key in ('errorCode', 'code')):
+        return True
+    message = response_message(response).lower().replace(' ', '')
+    return any(x in message for x in ('token失效', 'ticket失效', 'token已失效', 'ticket已失效',
+                                       'token过期', 'ticket过期', 'token已过期', 'ticket已过期',
+                                       '登录已过期', '登录已失效', '登录状态失效', '登录状态已失效'))
+
+
+def require_authorized(response: Any) -> None:
+    if auth_denied(response):
+        challenge = any(str(response.get(key, "")).strip() == "30002009" for key in ("errorCode", "code"))
+        raise AuthenticationRequired("云账号登录已失效，请重新登录", allow_exchange=not challenge)
+
+
+class DesktopUnavailable(RuntimeError):
+    def __init__(self, action: str, message: str):
+        super().__init__(message)
+        self.action = action
+
+
+def check_desktop_ready(response: Any, machine_id: str | None) -> None:
+    """Use the bound machine only. A transitional resource overrides available."""
+    require_authorized(response)
+    if not is_ok(response):
+        raise ProtocolError("云桌面状态查询失败")
+    if not machine_id:
+        raise DesktopUnavailable("machine_missing", "尚未选择云桌面")
+    rows = [m for m in extract_machine_candidates(response) if str(m["machineId"]) == str(machine_id)]
+    if not rows:
+        raise DesktopUnavailable("machine_missing", "未找到绑定的云桌面，请检查资源绑定")
+    flags = {str(m[key]).strip().lower() for m in rows
+             for key in ("resourceStatus", "resourceStatusCn", "machineStatus")}
+    if flags & {"onavailable", "onrestart", "starting", "restarting", "开机中", "重启中"}:
+        raise DesktopUnavailable("power_starting", "云桌面正在启动，等待就绪")
+    if flags & {"onshutdown", "stopping", "shuttingdown", "关机中"}:
+        raise DesktopUnavailable("power_stopping", "云桌面正在关机")
+    if flags & {"shutdown", "stopped", "poweredoff", "已关机"}:
+        raise DesktopUnavailable("powered_off", "云桌面已关机，请确认后手动开机")
+
+
+def selected_machine(machines: list[dict[str, Any]], machine_id: str | None):
+    return next((m for m in machines if m.get("machineId") and
+                 (not machine_id or str(m["machineId"]) == str(machine_id))), None)
+
+
 class ProtocolError(RuntimeError):
     def __init__(self, message: str, response: Any | None = None):
         super().__init__(message)
@@ -71,16 +127,34 @@ class CloudPcProtocolClient:
         self.device = device
         self.state = state
 
+    def _login_response(self, resp: Any, *, verification: bool = False) -> LoginResult:
+        # Evaluate this attempt in isolation. A previous token cannot prove
+        # that a new challenge or a failed verification succeeded.
+        body = response_body(resp)
+        body = body if isinstance(body, Mapping) else {}
+        message = response_message(resp)
+        code = str(resp.get("errorCode", "")) if isinstance(resp, Mapping) else ""
+        issued = any(body.get(k) for k in ("accessToken", "token", "accessTicket", "ticket"))
+        completed = verification and is_ok(resp) and issued
+        trust = code == "30002009" or (not completed and (
+            body.get("isCurrentDeviceTrustBeforeLogin") is False or "可信认证" in message))
+        sms = bool(body.get("code") and body.get("refreshCode") and not issued)
+        self.state.access_token = self.state.access_ticket = None
+        self.state.last_login_response = None
+        if trust or sms or is_ok(resp):
+            self.state.code = self.state.refresh_code = None
+            self._update_state_from_response(resp)
+        if trust or sms:
+            self.state.access_token = self.state.access_ticket = None
+            self.state.last_login_response = None
+        success = is_ok(resp) and not (trust or sms) and bool(self.state.access_token or self.state.access_ticket)
+        return LoginResult(ok=success, state=self.state, raw=resp, need_sms=trust or sms,
+                           need_trust=trust, message=message)
+
     def password_login(self, password: str) -> LoginResult:
         payload = password_login_payload(self.account.username, password, self.device)
         resp = self.transport.post(LOGIN_VERIFY_PATH, payload).response
-        self._update_state_from_response(resp)
-        body = response_body(resp)
-        err_msg = response_message(resp)
-        err_code = str(resp.get("errorCode", "")) if isinstance(resp, Mapping) else ""
-        need_trust = bool((body or {}).get("isCurrentDeviceTrustBeforeLogin") is False or err_code == "30002009" or "可信认证" in err_msg)
-        need_sms = bool(need_trust or ((body or {}).get("code") and (body or {}).get("refreshCode") and not self.state.access_token))
-        return LoginResult(ok=is_ok(resp), state=self.state, raw=resp, need_sms=need_sms, need_trust=need_trust, message=response_message(resp))
+        return self._login_response(resp)
 
     def send_sms(self, code_type: str = "login", mobile: str | None = None) -> Any:
         payload = send_verify_sms_payload(code_type, mobile or self.state.mobile or self.account.username, self.state)
@@ -89,8 +163,7 @@ class CloudPcProtocolClient:
     def sms_login(self, code: str, mobile: str | None = None) -> LoginResult:
         payload = sms_login_payload(mobile or self.account.username, code, self.device)
         resp = self.transport.post(VERIFY_SMS_PATH, payload).response
-        self._update_state_from_response(resp)
-        return LoginResult(ok=is_ok(resp), state=self.state, raw=resp, message=response_message(resp))
+        return self._login_response(resp, verification=True)
 
     def verify_two_factor_sms(self, code: str, password: str, mobile: str | None = None) -> LoginResult:
         payload = verify_two_factor_sms_payload(
@@ -103,8 +176,7 @@ class CloudPcProtocolClient:
             device=self.device,
         )
         resp = self.transport.post(VERIFY_TWO_FACTOR_SMS_PATH, payload).response
-        self._update_state_from_response(resp)
-        return LoginResult(ok=is_ok(resp), state=self.state, raw=resp, message=response_message(resp))
+        return self._login_response(resp, verification=True)
 
     def trust_device(self, verification_code: str, mobile: str | None = None) -> LoginResult:
         payload = {
@@ -120,18 +192,41 @@ class CloudPcProtocolClient:
             "isNeedTemporaryDeviceSelection": True,
         }
         resp = self.transport.post(TRUST_DEVICE_PATH, payload).response
-        self._update_state_from_response(resp)
-        return LoginResult(ok=is_ok(resp), state=self.state, raw=resp, message=response_message(resp))
+        return self._login_response(resp, verification=True)
 
     def verify_access_ticket(self) -> Any:
         payload = {"accessTicket": self.state.access_ticket or ""}
         resp = self.transport.post(VERIFY_ACCESS_TICKET_PATH, payload).response
-        self._update_state_from_response(resp)
+        if auth_denied(resp):
+            self.state.access_token = self.state.access_ticket = None
+            self.state.last_login_response = None
+        elif is_ok(resp):
+            self.state.access_token = None
+            self._update_state_from_response(resp)
         return resp
+
+    def require_session(self) -> None:
+        if self.state.access_token:
+            return
+        if not self.state.access_ticket:
+            raise AuthenticationRequired("请先完成云账号登录")
+        resp = self.verify_access_ticket()
+        require_authorized(resp)
+        if not is_ok(resp):
+            code = str(resp.get("errorCode") or resp.get("code") or "") if isinstance(resp, Mapping) else ""
+            if code and not code.startswith("5") and code != "429":
+                self.state.access_ticket = None
+                raise AuthenticationRequired("凭据无效，请重新登录")
+            raise ProtocolError("登录凭据换取失败")
+        if not self.state.access_token:
+            raise AuthenticationRequired("未获取有效登录凭据，请重新登录")
 
     def record_device_info(self) -> Any:
         payload = record_device_info_payload(self.state, self.device)
         resp = self.transport.post(RECORD_DEVICE_INFO_PATH, payload).response
+        require_authorized(resp)
+        if not is_ok(resp):
+            raise ProtocolError("设备登记失败")
         self._update_state_from_response(resp)
         login_uid = find_nested_value(resp, "loginUid")
         if login_uid not in (None, ""):
@@ -164,6 +259,9 @@ class CloudPcProtocolClient:
             error_msg=error_msg,
         )
         resp = self.transport.post(MACHINE_CONNECT_PATH, payload).response
+        require_authorized(resp)
+        if not is_ok(resp):
+            raise ProtocolError("云桌面登记失败")
         connect_id = find_nested_value(resp, "connectId")
         if connect_id not in (None, ""):
             self.state.last_connect_id = str(connect_id)
@@ -172,7 +270,8 @@ class CloudPcProtocolClient:
     def login_user_info(self) -> Any:
         payload = {"accessToken": self.state.access_token or "", "deviceUid": self.device.device_uid}
         resp = self.transport.post(GET_LOGIN_USER_INFO_PATH, payload).response
-        self._update_state_from_response(resp)
+        if is_ok(resp):
+            self._update_state_from_response(resp)
         return resp
 
     def get_desktop_status(self, *, instance_ids: Iterable[str] | None = None, resource_pool_uids: Iterable[str] | None = None) -> Any:
@@ -251,8 +350,16 @@ class CloudPcProtocolClient:
     def discover_machines(self) -> list[dict[str, Any]]:
         """Best-effort machine extraction from account/session responses and desktop status API."""
         candidates: list[dict[str, Any]] = []
-        for resp in [self.state.last_login_response, self.login_user_info(), self.get_device_info(), self.get_desktop_status()]:
-            candidates.extend(extract_machine_candidates(resp))
+        received = False
+        # Only current provider data may determine the selected desktop.
+        for fetch in (self.get_device_info, self.get_desktop_status, self.login_user_info):
+            resp = fetch()
+            require_authorized(resp)
+            if is_ok(resp):
+                received = True
+                candidates.extend(extract_machine_candidates(resp))
+        if not received:
+            raise ProtocolError("云桌面资源查询失败")
         # Preserve order while de-duplicating by machineId/instanceId/resourcePoolUid.
         seen: set[tuple[str, str, str]] = set()
         out: list[dict[str, Any]] = []
@@ -370,6 +477,7 @@ def extract_machine_candidates(obj: Any) -> list[dict[str, Any]]:
                     "resourcePoolUid": x.get("resourcePoolUid") or x.get("resourcePoolId") or "",
                     "resourceStatus": x.get("resourceStatus") or x.get("status") or "",
                     "machineStatus": x.get("machineStatus") or "",
+                    "resourceStatusCn": x.get("resourceStatusCn") or "",
                 })
             for v in x.values():
                 walk(v)

@@ -7,10 +7,10 @@ from contextlib import ExitStack, redirect_stdout
 from io import StringIO
 import dataclasses
 import json
+import math
 import os
 import sys
 import time
-import traceback
 from pathlib import Path
 from typing import Any
 
@@ -28,6 +28,8 @@ from ydcloudpc.builders import (
 from ydcloudpc.config_store import ConfigStore
 from ydcloudpc.csap import extract_csap_targets, fetch_connect_str
 from ydcloudpc.desktop_session import (
+    _read_reconnect_marker,
+    _reconnect_settle_seconds,
     desktop_status_live,
     desktop_session_status,
     extract_session_params_from_csap_summary,
@@ -46,7 +48,10 @@ from ydcloudpc.recovery import (
     classify_desktop_failure,
 )
 from ydcloudpc.scheduler import CloudPcRunner
-from ydcloudpc.service import CloudPcProtocolClient, extract_machine_candidates, is_ok, response_message
+from ydcloudpc.service import (
+    AuthenticationRequired, CloudPcProtocolClient, DesktopUnavailable, ProtocolError,
+    check_desktop_ready, is_ok, require_authorized, response_message, selected_machine,
+)
 
 
 def out(ok: bool, data: Any = None, message: str = "") -> None:
@@ -188,7 +193,7 @@ def public_start_result(result: dict[str, Any]) -> dict[str, Any]:
     reason = ""
     if not result.get("ok"):
         reason = str(result.get("message") or result.get("last_error") or "")
-        reason = " ".join(reason.split())[:300]
+        reason = str(redact(" ".join(reason.split())))[:300]
     return {
         "ok": bool(result.get("ok")),
         "reused": bool(result.get("reused")),
@@ -198,30 +203,33 @@ def public_start_result(result: dict[str, Any]) -> dict[str, Any]:
         "reason": reason,
     }
 
-def ensure_session_token(client: CloudPcProtocolClient) -> dict:
-    """trustDevice 通常只返回 accessTicket，需要 verifyAccessTicket 换取 accessToken。"""
-    info = {
-        "had_token_before": bool(client.state.access_token),
-        "had_ticket_before": bool(client.state.access_ticket),
-        "verified": False,
-        "has_token": bool(client.state.access_token),
-        "has_ticket": bool(client.state.access_ticket),
-        "raw": None,
-        "message": "",
-    }
-    if client.state.access_token:
-        info["message"] = "already has token"
-        return info
-    if not client.state.access_ticket:
-        info["message"] = "missing accessTicket"
-        return info
-    resp = client.verify_access_ticket()
-    info["verified"] = True
-    info["raw"] = resp
-    info["has_token"] = bool(client.state.access_token)
-    info["has_ticket"] = bool(client.state.access_ticket)
-    info["message"] = response_message(resp) if isinstance(resp, dict) else ""
-    return info
+def _auth_rejected(client, *, allow_exchange: bool = True) -> tuple[str, str]:
+    """No request replay. Verify at most one ticket between successful reports."""
+    state = client.state
+    may_renew = allow_exchange and state.access_token and state.access_ticket and not state.auth_refresh_pending
+    state.access_token = None
+    state.last_login_response = None
+    if may_renew:
+        try:
+            client.require_session()
+        except AuthenticationRequired:
+            pass
+        except (RequestException, TimeoutError, ConnectionError, ProtocolError):
+            return "control_error", "暂时无法换取登录凭据，等待退避重试"
+        else:
+            state.auth_refresh_pending = True
+            return "auth_renewed", "登录凭据已更新，等待下次状态确认"
+    state.access_ticket = None
+    state.auth_refresh_pending = False
+    state.auth_required = True
+    return "auth_required", "云账号登录已失效，已暂停自动连接，请重新登录"
+
+
+def _auth_failure(store, client, args, *, allow_exchange=True) -> None:
+    action, message = _auth_rejected(client, allow_exchange=allow_exchange)
+    state = client.state
+    store.save_state(args.account_id, state)
+    out(False, {"action": action, "control_ok": False, "connect_id": state.last_connect_id}, message)
 
 
 def _post_session_status_with_retry(transport, payload: dict[str, Any], attempts: int = 3):
@@ -236,6 +244,7 @@ def _post_session_status_with_retry(transport, payload: dict[str, Any], attempts
     for index in range(max(1, attempts)):
         rr = transport.post(UPDATE_SESSION_STATUS_PATH, payload)
         response = rr.response
+        require_authorized(response)
         if is_ok(response):
             return response, getattr(rr, "status_code", 200)
         code = str((response or {}).get("errorCode") if isinstance(response, dict) else "")
@@ -264,7 +273,13 @@ def _report_active_session(transport, state: SessionState, connect_id: str, *, h
         state=state,
     )
     try:
-        return _post_session_status_with_retry(transport, payload)
+        response, status = _post_session_status_with_retry(transport, payload)
+        require_authorized(response)
+        if holder_account is not None and not desktop_status_live(public_desktop_status(holder_account)):
+            raise HolderDisconnectedDuringReport("状态上报期间桌面连接已断开")
+        if is_ok(response):
+            state.auth_refresh_pending = False
+        return response, status
     except (RequestException, TimeoutError, ConnectionError) as exc:
         # The holder can exit while a read is blocked. Let the existing
         # desktop recovery path handle an actual disconnect.
@@ -374,91 +389,82 @@ def cmd_init_account(args: argparse.Namespace) -> None:
     out(True, {"account": account.__dict__, "device": device.to_json()})
 
 
+def _complete_login(store, client, args, result) -> None:
+    state = client.state
+    message = str(redact(result.message))[:200]
+    ok = False
+    if result.ok:
+        exchanged = not state.access_token
+        try:
+            client.require_session()
+        except (AuthenticationRequired, ProtocolError) as exc:
+            message = str(exc)
+        except (RequestException, TimeoutError, ConnectionError):
+            message = "登录凭据换取暂不可用，请稍后重试"
+        else:
+            ok = True
+            state.auth_refresh_pending = exchanged
+    state.auth_required = not ok
+    if not ok and not (result.need_trust or result.need_sms):
+        message = message if message and message not in {"OK", "成功", "success"} else "未获取新的登录凭据"
+    store.save_state(args.account_id, state)
+    out(ok, {"need_sms": result.need_sms, "need_trust": result.need_trust,
+             "has_token": ok, "has_ticket": bool(ok and state.access_ticket)},
+        "登录成功" if ok else message or "未完成登录验证")
+
+
 def cmd_password_login(args: argparse.Namespace) -> None:
-    store, client, account, device, state, _ = build_client(args)
-    password = args.password or os.environ.get("YD_PW", "")
-    if not password:
+    store, client, *_ = build_client(args)
+    if not args.password:
         out(False, message="缺少密码")
         return
-    result = client.password_login(password)
-    verify_info = {}
-    if result.ok and not client.state.access_token and client.state.access_ticket:
-        verify_info = ensure_session_token(client)
-    save_all(store, args.account_id, account, device, client.state)
-    out(
-        bool(result.ok and (client.state.access_token or result.need_sms or result.need_trust)),
-        {
-            "need_sms": result.need_sms,
-            "need_trust": result.need_trust,
-            "has_token": bool(client.state.access_token),
-            "has_ticket": bool(client.state.access_ticket),
-            "mobile": client.state.mobile,
-            "verify": verify_info,
-            "raw": result.raw,
-        },
-        result.message,
-    )
+    _complete_login(store, client, args, client.password_login(args.password))
 
 
 def cmd_send_sms(args: argparse.Namespace) -> None:
-    store, client, account, device, state, _ = build_client(args)
+    _, client, *_ = build_client(args)
     resp = client.send_sms(args.code_type, args.mobile)
-    save_all(store, args.account_id, account, device, client.state)
-    out(is_ok(resp), {"raw": resp}, response_message(resp))
+    out(is_ok(resp), {}, str(redact(response_message(resp)))[:200])
 
 
 def cmd_sms_login(args: argparse.Namespace) -> None:
-    store, client, account, device, state, _ = build_client(args)
-    result = client.sms_login(args.code, args.mobile)
-    save_all(store, args.account_id, account, device, client.state)
-    out(result.ok, {"has_token": bool(client.state.access_token), "raw": result.raw}, result.message)
+    store, client, *_ = build_client(args)
+    _complete_login(store, client, args, client.sms_login(args.code, args.mobile))
 
 
 def cmd_trust_device(args: argparse.Namespace) -> None:
-    store, client, account, device, state, _ = build_client(args)
-    result = client.trust_device(args.code, args.mobile)
-    verify_info = {}
-    if result.ok:
-        verify_info = ensure_session_token(client)
-    save_all(store, args.account_id, account, device, client.state)
-    ok = bool(result.ok and client.state.access_token)
-    out(ok, {
-        "has_token": bool(client.state.access_token),
-        "has_ticket": bool(client.state.access_ticket),
-        "verify": verify_info,
-        "raw": result.raw,
-    }, result.message or verify_info.get("message", ""))
+    store, client, *_ = build_client(args)
+    _complete_login(store, client, args, client.trust_device(args.code, args.mobile))
 
 
 def cmd_two_factor(args: argparse.Namespace) -> None:
-    store, client, account, device, state, _ = build_client(args)
-    password = args.password or os.environ.get("YD_PW", "")
-    result = client.verify_two_factor_sms(args.code, password, args.mobile)
-    save_all(store, args.account_id, account, device, client.state)
-    out(result.ok, {"has_token": bool(client.state.access_token), "raw": result.raw}, result.message)
+    store, client, *_ = build_client(args)
+    _complete_login(store, client, args, client.verify_two_factor_sms(args.code, args.password, args.mobile))
 
 
 def cmd_discover(args: argparse.Namespace) -> None:
     store, client, account, device, state, _ = build_client(args)
-    ensure_session_token(client)
-    if not client.state.access_token:
-        save_all(store, args.account_id, account, device, client.state)
-        out(False, {"machines": [], "selected": None}, "未登录，缺少 accessToken")
+    try:
+        if state.auth_required:
+            raise AuthenticationRequired()
+        client.require_session()
+        machines = client.discover_machines()
+    except AuthenticationRequired as exc:
+        _auth_failure(store, client, args, allow_exchange=exc.allow_exchange and not state.auth_required)
         return
-    machines = client.discover_machines()
-    if args.save_first and machines:
-        m = machines[0]
-        account.machine_id = str(m.get("machineId") or "") or account.machine_id
+    m = selected_machine(machines, account.machine_id)
+    if args.save_first and m:
+        account.machine_id = str(m["machineId"])
         account.machine_name = str(m.get("machineName") or "") or account.machine_name
         account.instance_id = str(m.get("instanceId") or "") or account.instance_id
         account.resource_pool_uid = str(m.get("resourcePoolUid") or "") or account.resource_pool_uid
-    save_all(store, args.account_id, account, device, client.state)
+    save_all(store, args.account_id, account, device, state)
     out(True, {"machines": machines, "selected": {
         "machine_id": account.machine_id,
         "machine_name": account.machine_name,
         "instance_id": account.instance_id,
         "resource_pool_uid": account.resource_pool_uid,
-    }})
+    } if m and account.machine_id else None})
 
 
 def cmd_select_machine(args: argparse.Namespace) -> None:
@@ -480,9 +486,17 @@ def cmd_select_machine(args: argparse.Namespace) -> None:
 def cmd_operate(args: argparse.Namespace) -> None:
     store, client, account, device, state, _ = build_client(args)
     op = normalize_machine_operate(args.operate)
-    resp = client.resource_operate(op)
-    save_all(store, args.account_id, account, device, client.state)
-    out(is_ok(resp), {"raw": resp, "operate": op}, response_message(resp))
+    try:
+        if state.auth_required:
+            raise AuthenticationRequired()
+        client.require_session()
+        resp = client.resource_operate(op)
+        require_authorized(resp)
+    except AuthenticationRequired as exc:
+        _auth_failure(store, client, args, allow_exchange=exc.allow_exchange and not state.auth_required)
+        return
+    store.save_state(args.account_id, state)
+    out(is_ok(resp), {"operate": op}, str(redact(response_message(resp)))[:200])
 
 
 def cmd_status(args: argparse.Namespace) -> None:
@@ -496,7 +510,7 @@ def cmd_status(args: argparse.Namespace) -> None:
         "account": account.__dict__ if hasattr(account, "__dict__") else account,
         "device": device.to_json(),
         "state": {
-            "has_token": bool(state.access_token),
+            "has_token": bool(state.access_token and not state.auth_required),
             "has_ticket": bool(state.access_ticket),
             "mobile": state.mobile,
             "server_login_uid": state.server_login_uid,
@@ -523,9 +537,11 @@ def cmd_status(args: argparse.Namespace) -> None:
     out(True, info)
 
 
-def _fetch_csap(client: CloudPcProtocolClient, account: AccountConfig, log_dir: str | None = None):
-    device_info = client.get_device_info()
-    targets = extract_csap_targets(device_info, preferred_machine_id=account.machine_id)
+def _fetch_csap(client: CloudPcProtocolClient, account: AccountConfig, log_dir: str | None = None, *, device_info=None):
+    if device_info is None:
+        device_info = client.get_device_info()
+        check_desktop_ready(device_info, account.machine_id)
+    targets = [t for t in extract_csap_targets(device_info) if t.machine_id == str(account.machine_id)]
     if not targets:
         raise RuntimeError("未从 getDeviceInfo/customLoginParams 发现可用 CAG/CSAP 目标")
     # The account can expose several CAG generations.  The interactive CMSS
@@ -575,43 +591,9 @@ def _fetch_csap(client: CloudPcProtocolClient, account: AccountConfig, log_dir: 
     return {"summary": summary, "session_params": session_params, "target": target.to_json()}
 
 
-def _fetch_csap_summary(client: CloudPcProtocolClient, account: AccountConfig, log_dir: str | None = None):
-    return _fetch_csap(client, account, log_dir)["summary"]
-
-
 def cmd_ensure_connected(args: argparse.Namespace) -> None:
-    store, client, account, device, state, transport = build_client(args)
-    ensure_session_token(client)
-    if not client.state.access_token:
-        save_all(store, args.account_id, account, device, client.state)
-        out(False, message="未登录，缺少 accessToken")
-        return
-
-    def pre_connect():
-        try:
-            client.verify_access_ticket()
-        except Exception:
-            pass
-        try:
-            return _fetch_csap_summary(client, account, args.log_dir or None)
-        except Exception as exc:
-            return {"error": str(exc)}
-
-    runner = CloudPcRunner(transport, account, client.state, device, pre_connect=pre_connect, require_connect_id=True)
-    result = runner.connect_once()
-    control_ok = True
-    control_message = ""
-    if result.connected and result.connect_id:
-        resp, _ = _report_active_session(transport, client.state, result.connect_id)
-        control_ok = is_ok(resp)
-        control_message = response_message(resp) if not control_ok else ""
-    save_all(store, args.account_id, account, device, client.state)
-    out(bool(result.connected), {
-        "connect_id": result.connect_id,
-        "preconnect": result.preconnect,
-        "control_ok": control_ok,
-        "control_message": control_message,
-    })
+    # A control-plane registration alone is not a connected desktop.
+    cmd_keepalive_tick(args)
 
 
 def cmd_stop_session(args: argparse.Namespace) -> None:
@@ -628,18 +610,20 @@ def cmd_stop_session(args: argparse.Namespace) -> None:
         stop_result = stop_desktop_session(args.account_id)
     except Exception as exc:
         stop_result = {"ok": False, "message": f"{type(exc).__name__}: {exc}"}
-    release_resp = None
+    release_ok = not state.last_connect_id
     release_http_status = 0
-    if client.state.last_connect_id:
-        release_resp, release_http_status = _release_control_session(
-            transport, client.state, client.state.last_connect_id
-        )
-    release_ok = bool(is_ok(release_resp)) if isinstance(release_resp, dict) else not bool(client.state.last_connect_id)
-    client.state.last_connect_id = None
-    client.state.client_connect_id = None
-    _mark_desktop_success(client.state)
-    save_all(store, args.account_id, account, device, client.state)
-    out(True, {
+    if state.last_connect_id and state.access_token and not state.auth_required:
+        try:
+            response, release_http_status = _release_control_session(transport, state, state.last_connect_id)
+            release_ok = is_ok(response)
+        except (AuthenticationRequired, RequestException, TimeoutError, ConnectionError):
+            # Keep the pending release until a valid login and the next tick.
+            pass
+    if release_ok:
+        state.last_connect_id = None
+        state.client_connect_id = None
+    store.save_state(args.account_id, state)
+    out(bool(stop_result.get("ok")), {
         "stopped": bool(stop_result.get("ok")),
         "holder_stopped": bool(stop_result.get("stopped")),
         "forced_kill": bool(stop_result.get("forced_kill")),
@@ -664,37 +648,24 @@ def apply_settings(account: AccountConfig, args: argparse.Namespace) -> None:
 def cmd_keepalive_tick(args: argparse.Namespace) -> None:
     store, client, account, device, state, transport = build_client(args)
     apply_settings(account, args)
-    ensure_session_token(client)
-    if not client.state.access_token:
-        save_all(store, args.account_id, account, device, client.state)
-        out(False, {"needs_login": True}, "未登录")
+    mode = (account.mode or "periodic").lower()
+    if state.auth_required or not (state.access_token or state.access_ticket):
+        save_all(store, args.account_id, account, device, state)
+        out(False, {"action": "auth_required", "needs_login": not state.auth_required,
+                    "connect_id": state.last_connect_id}, "请完成云账号登录")
         return
 
-    mode = (account.mode or "periodic").lower()
-    desktop = {"ok": False}
-    csap_info = None
+    desktop = {}
+    device_info = None
 
     def pre_connect():
-        nonlocal csap_info, desktop
-        try:
-            client.verify_access_ticket()
-        except Exception:
-            pass
-        try:
-            csap_info = _fetch_csap(client, account, args.log_dir or None)
-            # 真正建立 CAG/桌面会话，避免只上报 CEM 导致卡在登录认证
-            desktop = public_start_result(start_desktop_session(args.account_id, csap_info["session_params"]))
-            summary = dict(csap_info.get("summary") or {})
-            summary["desktopSession"] = {
-                "ok": bool(desktop.get("ok")),
-                "reused": bool(desktop.get("reused")),
-                "status": desktop.get("status") or {},
-                "message": desktop.get("message") or "",
-            }
-            return summary
-        except Exception as exc:
-            desktop = {"ok": False, "message": str(exc)}
-            return {"error": str(exc), "desktopSession": desktop}
+        nonlocal desktop
+        if live_before:
+            desktop = {"ok": True, "reused": True, "status": ds}
+        else:
+            csap = _fetch_csap(client, account, args.log_dir or None, device_info=device_info)
+            desktop = public_start_result(start_desktop_session(args.account_id, csap["session_params"]))
+        return {"desktopSession": desktop}
 
     runner = CloudPcRunner(transport, account, client.state, device, pre_connect=pre_connect, require_connect_id=True)
     try:
@@ -712,7 +683,7 @@ def cmd_keepalive_tick(args: argparse.Namespace) -> None:
         # seconds can recreate the same CAG/TLS reconnect storm that persistent
         # mode is explicitly protected from.
         if not live_before and retry_at > now:
-            retry_after = max(1, min(3600, int(retry_at - now)))
+            retry_after = max(1, min(3600, math.ceil(retry_at - now)))
             out(False, {
                 "mode": mode,
                 "action": "recovery_backoff",
@@ -724,11 +695,22 @@ def cmd_keepalive_tick(args: argparse.Namespace) -> None:
             }, f"desktop recovery backoff: retry in {retry_after}s")
             return
 
+        if not live_before and (Path(args.runtime) / "desktop_holder" / "reconnect_marker.json").is_file():
+            # Keep the shared worker free during the mandatory guest teardown.
+            delay = math.ceil(_reconnect_settle_seconds(_read_reconnect_marker(args.account_id), now))
+            if delay > 0:
+                out(False, {"action": "settling", "retry_after": delay, "connect_id": state.last_connect_id},
+                    f"上次连接正在释放，{delay} 秒后重试")
+                return
+
+        if not state.access_token:
+            client.require_session()
+            state.auth_refresh_pending = True
         release_info: dict[str, Any] = {}
 
         # 持续模式：已有连接只做 CEM 心跳，不重复拉 CSAP、不抢 holder。
         # 周期模式：为避免云电脑停在登录认证，同样保持连接/桌面会话。
-        if client.state.last_connect_id and mode == "persistent":
+        if client.state.last_connect_id:
             if live_before:
                 resp, control_http_status = _report_active_session(
                     transport, client.state, client.state.last_connect_id, holder_account=args.account_id,
@@ -748,8 +730,7 @@ def cmd_keepalive_tick(args: argparse.Namespace) -> None:
                     "desktop": ds,
                     "control_ok": control_ok,
                     "control_http_status": control_http_status,
-                    "warning": warning,
-                    "raw": resp,
+                    "warning": str(redact(warning))[:300],
                 }, "")
                 return
 
@@ -759,6 +740,7 @@ def cmd_keepalive_tick(args: argparse.Namespace) -> None:
             release_resp, release_http_status = _release_control_session(
                 transport, client.state, client.state.last_connect_id
             )
+            require_authorized(release_resp)
             release_ok = is_ok(release_resp) if isinstance(release_resp, dict) else False
             release_info = {
                 "ok": release_ok,
@@ -769,6 +751,10 @@ def cmd_keepalive_tick(args: argparse.Namespace) -> None:
             client.state.client_connect_id = None
             save_all(store, args.account_id, account, device, client.state)
 
+        if not live_before and account.machine_id:
+            # Use the same provider response for the power check and CSAP.
+            device_info = client.get_device_info()
+            check_desktop_ready(device_info, account.machine_id)
         result = runner.connect_once()
         ds = public_desktop_status(args.account_id)
         desktop_ok = desktop_status_live(ds)
@@ -793,7 +779,7 @@ def cmd_keepalive_tick(args: argparse.Namespace) -> None:
                 "preconnect": result.preconnect,
                 "control_ok": control_ok,
                 "control_http_status": control_http_status,
-                "control_message": control_message,
+                "control_message": str(redact(control_message))[:300],
             }, "")
             return
 
@@ -836,7 +822,7 @@ def cmd_keepalive_tick(args: argparse.Namespace) -> None:
             failure["kind"] = "cem_session_failed"
 
         save_all(store, args.account_id, account, device, client.state)
-        retry_after = max(1, min(3600, int(float(client.state.desktop_retry_at or 0.0) - time.time())))
+        retry_after = max(1, min(3600, math.ceil(float(client.state.desktop_retry_at or 0.0) - time.time())))
         message = failure.get("reason") or "desktop session not ready"
         out(False, {
             "mode": mode,
@@ -850,26 +836,41 @@ def cmd_keepalive_tick(args: argparse.Namespace) -> None:
             "failure": failure,
             "retry_after": retry_after,
         }, message)
+    except AuthenticationRequired as exc:
+        _auth_failure(store, client, args, allow_exchange=exc.allow_exchange)
+    except DesktopUnavailable as exc:
+        # No registration or power action. No desktop failure was attempted.
+        state.auth_refresh_pending = False
+        save_all(store, args.account_id, account, device, state)
+        out(False, {"mode": mode, "action": exc.action,
+                    "retry_after": 300 if exc.action in {"powered_off", "machine_missing"} else 30}, str(exc))
+    except (ProtocolError, RequestException, TimeoutError, ConnectionError) as exc:
+        # A control-plane error does not imply a dead holder or lost registration.
+        save_all(store, args.account_id, account, device, state)
+        out(False, {"mode": mode, "action": "control_error", "control_ok": False,
+                    "connect_id": state.last_connect_id}, _safe_error(exc))
     except Exception as exc:
-        if not isinstance(exc, HolderDisconnectedDuringReport):
-            client.state.last_connect_id = None
-            client.state.client_connect_id = None
+        if not state.last_connect_id:
+            state.client_connect_id = None
+        status = public_desktop_status(args.account_id)
         failure = _record_desktop_failure(
             client.state,
             desktop,
-            public_desktop_status(args.account_id),
-            str(exc),
+            desktop.get("status") or status,
+            _safe_error(exc),
             time.time(),
         )
         save_all(store, args.account_id, account, device, client.state)
-        retry_after = max(1, min(3600, int(float(client.state.desktop_retry_at or 0.0) - time.time())))
+        retry_after = max(1, min(3600, math.ceil(float(client.state.desktop_retry_at or 0.0) - time.time())))
         out(False, {
             "mode": mode,
-            "action": "error",
-            "desktop": public_desktop_status(args.account_id),
+            "action": "connect_failed" if desktop and not desktop.get("ok") else "error",
+            "desktop": status,
+            "desktop_start": desktop,
+            "connect_id": state.last_connect_id,
             "failure": failure,
             "retry_after": retry_after,
-        }, str(redact(str(exc))))
+        }, failure["reason"])
 
 
 def cmd_update_account(args: argparse.Namespace) -> None:
@@ -911,6 +912,10 @@ def cmd_logout(args: argparse.Namespace) -> None:
     client.state.access_ticket = None
     client.state.last_connect_id = None
     client.state.server_login_uid = None
+    client.state.code = client.state.refresh_code = None
+    client.state.last_login_response = None
+    client.state.auth_required = True
+    client.state.auth_refresh_pending = False
     save_all(store, args.account_id, account, device, client.state)
     out(True, {"logged_out": True})
 
@@ -936,6 +941,12 @@ def worker_request(line: str, secrets: str) -> None:
     print(lines[0], flush=True)
 
 
+def _safe_error(exc: Exception) -> str:
+    if isinstance(exc, (RequestException, TimeoutError, ConnectionError)):
+        return f"云端请求未完成 ({type(exc).__name__})"
+    return str(redact(str(exc)))[:300] or type(exc).__name__
+
+
 def run_worker(secrets: str) -> int:
     import signal
 
@@ -946,7 +957,7 @@ def run_worker(secrets: str) -> int:
         try:
             worker_request(line, secrets)
         except Exception as exc:
-            out(False, message=str(exc))
+            out(False, message=_safe_error(exc))
     return 0
 
 
@@ -976,7 +987,6 @@ def main() -> int:
 
     p = sub.add_parser("password-login")
     p.add_argument("account_id")
-    p.add_argument("--password", default="")
 
     p = sub.add_parser("send-sms")
     p.add_argument("account_id")
@@ -985,18 +995,14 @@ def main() -> int:
 
     p = sub.add_parser("sms-login")
     p.add_argument("account_id")
-    p.add_argument("--code", required=True)
     p.add_argument("--mobile", default=None)
 
     p = sub.add_parser("trust-device")
     p.add_argument("account_id")
-    p.add_argument("--code", required=True)
     p.add_argument("--mobile", default=None)
 
     p = sub.add_parser("two-factor")
     p.add_argument("account_id")
-    p.add_argument("--code", required=True)
-    p.add_argument("--password", default="")
     p.add_argument("--mobile", default=None)
 
     p = sub.add_parser("discover")
@@ -1037,6 +1043,13 @@ def main() -> int:
 
     args = parser.parse_args()
     try:
+        if args.cmd in {"password-login", "sms-login", "trust-device", "two-factor"}:
+            auth = json.load(sys.stdin)
+            args.password = auth.get("password", "")
+            args.code = auth.get("code", "")
+            if args.cmd != "password-login" and not args.code:
+                out(False, message="缺少验证码")
+                return 1
         {
             "init-account": cmd_init_account,
             "password-login": cmd_password_login,
@@ -1056,7 +1069,7 @@ def main() -> int:
         }[args.cmd](args)
         return 0
     except Exception as exc:
-        out(False, {"trace": traceback.format_exc()}, str(exc))
+        out(False, message=_safe_error(exc))
         return 1
 
 

@@ -17,6 +17,7 @@ from .builders import (
 )
 from .models import AccountConfig, DeviceProfile, SessionState
 from .redaction import redact
+from .service import AuthenticationRequired, is_ok, require_authorized
 
 
 class Transport(Protocol):
@@ -60,10 +61,13 @@ class CloudPcRunner:
         self.state.client_connect_id = str(uuid.uuid4())
         if self.device is not None:
             record_resp = self.transport.post(RECORD_DEVICE_INFO_PATH, record_device_info_payload(self.state, self.device)).response
+            require_authorized(record_resp)
+            if not is_ok(record_resp):
+                raise RunnerProtocolError("设备信息登记失败")
             login_uid = _find_nested_value(record_resp, "loginUid")
             if login_uid not in (None, ""):
                 self.state.server_login_uid = str(login_uid)
-            self.transport.post(
+            reported = self.transport.post(
                 UPDATE_SESSION_STATUS_PATH,
                 session_status_payload(
                     connect_status_items=[],
@@ -72,7 +76,13 @@ class CloudPcRunner:
                     state=self.state,
                 ),
             )
+            require_authorized(reported.response)
         self.last_preconnect = self.pre_connect() if self.pre_connect else None
+        if isinstance(self.last_preconnect, dict):
+            result = self.last_preconnect.get("desktopSession") or {}
+            if self.last_preconnect.get("error") or result.get("ok") is False:
+                reason = result.get("reason") or self.last_preconnect.get("error") or "desktop session not ready"
+                raise RunnerProtocolError(str(redact(reason))[:300])
         req = machine_connect_payload(
             machine_id=self.account.machine_id or "",
             machine_name=self.account.machine_name or "",
@@ -81,6 +91,9 @@ class CloudPcRunner:
             device=self.device,
         )
         resp = self.transport.post(MACHINE_CONNECT_PATH, req).response
+        require_authorized(resp)
+        if not is_ok(resp):
+            raise RunnerProtocolError(_response_message(resp) or "machineConnect 失败")
         body = _response_body(resp)
         connect_id = (((body or {}).get("data") or {}).get("connectId") if isinstance(body, dict) else None)
         if not connect_id and isinstance(body, dict):
@@ -100,7 +113,7 @@ class CloudPcRunner:
             login_uid=self.state.server_login_uid,
             state=self.state,
         )
-        self.transport.post(UPDATE_SESSION_STATUS_PATH, req)
+        require_authorized(self.transport.post(UPDATE_SESSION_STATUS_PATH, req).response)
         self.state.last_connect_id = None
 
     def periodic(self, loops: int = 1) -> None:
@@ -127,7 +140,7 @@ class CloudPcRunner:
                         login_uid=self.state.server_login_uid,
                         state=self.state,
                     )
-                    self.transport.post(UPDATE_SESSION_STATUS_PATH, req)
+                    require_authorized(self.transport.post(UPDATE_SESSION_STATUS_PATH, req).response)
                 else:
                     result = self.connect_once()
                     if result.connected:
@@ -137,7 +150,10 @@ class CloudPcRunner:
                             login_uid=self.state.server_login_uid,
                             state=self.state,
                         )
-                        self.transport.post(UPDATE_SESSION_STATUS_PATH, req)
+                        require_authorized(self.transport.post(UPDATE_SESSION_STATUS_PATH, req).response)
+            except AuthenticationRequired:
+                # End the CLI loop until the user completes a fresh login.
+                raise
             except Exception as exc:
                 # Network errors on an established status report do not
                 # invalidate the registration. Keep pacing both failure paths.

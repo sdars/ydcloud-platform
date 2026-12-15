@@ -1,6 +1,18 @@
 // Run under Node 22 with --experimental-strip-types, without a browser.
 import assert from 'node:assert/strict'
 import { usePoll } from '../composables/usePoll.ts'
+import { useFormatters } from '../composables/useFormatters.ts'
+
+const fmt = useFormatters()
+for (const status of ['auth_required', 'need_trust', 'need_sms', 'powered_off', 'machine_missing', 'control_error']) {
+  assert.equal(fmt.accountAttention({ status }), true)
+  assert.equal(fmt.accountOnline({ status, enabled: true }), false)
+  assert.notEqual(fmt.statusMeta(status).label, status)
+}
+assert.equal(fmt.accountOnline({ status: 'online', enabled: false }), false)
+assert.equal(fmt.accountOnline({ status: 'online', enabled: true }), true)
+assert.equal(fmt.accountOnline({ status: 'ok', enabled: true }), false)
+assert.equal(fmt.desktopStage({ connected: false, auth_complete: true, main_linked: true }), '桌面会话已断开')
 
 let mount, unmount, callback, delay, release
 let calls = 0

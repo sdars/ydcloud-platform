@@ -18,7 +18,7 @@ from .offline_transport import DryRunTransport
 from .real_transport import CemHttpTransport
 from .redaction import redact
 from .scheduler import CloudPcRunner
-from .service import CloudPcProtocolClient
+from .service import CloudPcProtocolClient, check_desktop_ready, is_ok, require_authorized, selected_machine
 from .coverage import audit as protocol_audit
 from .desktop_session import (
     DesktopSession,
@@ -71,7 +71,8 @@ def make_real_client(args, cfg, dev, state) -> CloudPcProtocolClient:
 
 def fetch_csap_for_account(client: CloudPcProtocolClient, cfg: AccountConfig, args):
     device_info = client.get_device_info()
-    targets = extract_csap_targets(device_info, preferred_machine_id=cfg.machine_id)
+    check_desktop_ready(device_info, cfg.machine_id)
+    targets = [t for t in extract_csap_targets(device_info) if t.machine_id == str(cfg.machine_id)]
     if not targets:
         raise SystemExit("未从 getDeviceInfo/customLoginParams 发现可用 CAG/CSAP 目标")
     index = getattr(args, "cag_index", 0)
@@ -637,8 +638,9 @@ def main() -> None:
         client = make_real_client(args, cfg, dev, state)
         machines = client.discover_machines()
         selected = None
-        if args.save_first and machines:
-            selected = machines[0]
+        if args.save_first:
+            selected = selected_machine(machines, cfg.machine_id)
+        if selected:
             cfg.machine_id = selected.get("machineId") or cfg.machine_id
             cfg.machine_name = selected.get("machineName") or cfg.machine_name
             cfg.instance_id = selected.get("instanceId") or cfg.instance_id
@@ -654,12 +656,12 @@ def main() -> None:
     elif args.cmd in {"check-password", "reload-auth-password"}:
         client = make_real_client(args, cfg, dev, state)
         resp = client.check_user_password(resolve_password(store, args.account_id, args))
-        print_json({"ok": True, "flow": "reload" if args.cmd == "reload-auth-password" else "generic", "response": resp})
+        print_json({"ok": is_ok(resp), "flow": "reload" if args.cmd == "reload-auth-password" else "generic", "response": resp})
     elif args.cmd in {"check-verification-code", "reload-auth-sms", "transfer-auth-sms"}:
         client = make_real_client(args, cfg, dev, state)
         code_type = "reload" if args.cmd == "reload-auth-sms" else "transfer" if args.cmd == "transfer-auth-sms" else args.code_type
         resp = client.check_verification_code(args.code, code_type, args.mobile)
-        print_json({"ok": True, "codeType": normalize_code_type(code_type), "response": resp})
+        print_json({"ok": is_ok(resp), "codeType": normalize_code_type(code_type), "response": resp})
     elif args.cmd == "transfer-check":
         client = make_real_client(args, cfg, dev, state)
         resp = client.check_transfer_resource(args.instance_id)
@@ -679,7 +681,7 @@ def main() -> None:
 
     elif args.cmd == "csap-connect-str":
         client = make_real_client(args, cfg, dev, state)
-        client.verify_access_ticket()
+        client.require_session()
         result = fetch_csap_for_account(client, cfg, args)
         store.save_state(args.account_id, state)
         print_json({"ok": True, "summary": result.summary()})
@@ -688,8 +690,9 @@ def main() -> None:
         tr = CemHttpTransport(env, log_dir=args.log_dir, timeout=args.timeout, retries=args.retries)
         client = CloudPcProtocolClient(tr, cfg, dev, state)
 
+        client.require_session()
+
         def pre_connect():
-            client.verify_access_ticket()
             return fetch_csap_for_account(client, cfg, args).summary()
 
         runner = CloudPcRunner(tr, cfg, state, dev, pre_connect=pre_connect, require_connect_id=True)
@@ -706,13 +709,14 @@ def main() -> None:
         tr = CemHttpTransport(env, log_dir=args.log_dir, timeout=args.timeout, retries=args.retries)
         client = CloudPcProtocolClient(tr, cfg, dev, state)
 
-        ticket_resp = client.verify_access_ticket()
+        client.require_session()
         status_resp = None
         deadline = time.time() + max(0, args.max_wait)
         polls = 0
         while True:
             polls += 1
             status_resp = client.get_desktop_status(instance_ids=[cfg.instance_id] if cfg.instance_id else None)
+            require_authorized(status_resp)
             status_dump = json.dumps(status_resp, ensure_ascii=False)
             # 重启中时服务端明确返回 onRestart；恢复 available 后再继续 CSAP/连接上报。
             if "onRestart" not in status_dump or time.time() >= deadline:
@@ -732,11 +736,11 @@ def main() -> None:
         if result.connect_id:
             keepalive_resp = client.update_session_status(connect_status_items=[connect_item(result.connect_id, True)])
         store.save_state(args.account_id, state)
+        require_authorized(keepalive_resp)
         print_json({
-            "ok": bool(result.connected),
+            "ok": bool(result.connected and is_ok(keepalive_resp)),
             "adbDependency": False,
             "polls": polls,
-            "ticket": ticket_resp,
             "desktopStatus": status_resp,
             "preconnect": result.preconnect,
             "connectId": result.connect_id,

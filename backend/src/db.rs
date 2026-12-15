@@ -49,6 +49,17 @@ pub struct CloudAccount {
     pub updated_at: String,
 }
 
+impl CloudAccount {
+    pub fn awaiting_login(&self) -> bool {
+        matches!(self.status.as_str(), "auth_required" | "need_trust" | "need_sms" | "login_failed" | "trusted_no_token")
+    }
+
+    fn needs_attention(&self) -> bool {
+        self.awaiting_login() || matches!(self.status.as_str(),
+            "error" | "control_error" | "powered_off" | "power_stopping" | "machine_missing")
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct JobLog {
     pub id: String,
@@ -81,6 +92,16 @@ impl Db {
         std::fs::create_dir_all(data_dir.join("logs"))?;
         let db_path = data_dir.join("platform.db");
         let conn = Connection::open(&db_path).with_context(|| format!("open db {}", db_path.display()))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            for file in ["platform.db", "platform.db-shm", "platform.db-wal"] {
+                let path = data_dir.join(file);
+                if path.is_file() {
+                    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
+                }
+            }
+        }
         conn.execute_batch(
             r#"
             PRAGMA journal_mode=WAL;
@@ -655,15 +676,50 @@ impl Db {
         Ok(out)
     }
 
+    // Readiness never launches a worker or asks the cloud provider. Only
+    // enabled accounts are considered; do not hold the DB lock during I/O.
+    pub fn desktops_ready(&self) -> Result<bool> {
+        let accounts = {
+            let conn = self.conn.lock().map_err(|_| anyhow!("db lock"))?;
+            let mut stmt = conn.prepare_cached(
+                "SELECT id, status, interval_seconds, last_run_at FROM cloud_accounts WHERE enabled=1",
+            )?;
+            let rows = stmt.query_map([], |row| Ok((
+                row.get::<_, String>(0)?, row.get::<_, String>(1)?,
+                row.get::<_, i64>(2)?, row.get::<_, Option<String>>(3)?,
+            )))?;
+            rows.collect::<rusqlite::Result<Vec<_>>>()?
+        };
+        let now = Utc::now().timestamp();
+        Ok(!accounts.is_empty() && accounts.iter().all(|(id, status, interval, last_run)| {
+            let last = last_run.as_deref().and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok());
+            if !matches!(status.as_str(), "online" | "connected" | "heartbeat_ok") ||
+                !last.is_some_and(|t| (0..=interval.saturating_mul(2).max(60)).contains(&(now - t.timestamp()))) {
+                return false;
+            }
+            let file = self.account_runtime_dir(id).join("desktop_holder/status.json");
+            let Some(meta) = std::fs::read(file).ok().and_then(|v| serde_json::from_slice::<Value>(&v).ok()) else {
+                return false;
+            };
+            let s = &meta["status"];
+            let age = now as f64 - meta["updated_at"].as_f64().unwrap_or_default();
+            (-1.0..=10.0).contains(&age) && s["connected"] == true && s["auth_stage"] == "holding"
+                && s["main_linked"] == true && s["ticket_ok"] == true && s["main_init_seen"] == true
+                && s["agent_logon_state"] == 1 && s["channels_list_seen"] == true && s["tls_stream_desync"] != true
+                && s["close_reason"].as_str().unwrap_or("").is_empty()
+                && (s["session_uptime_sec"].as_f64().unwrap_or_default() < 60.0 || s["hold_heartbeats"].as_u64().unwrap_or_default() > 0)
+        }))
+    }
+
     pub fn dashboard_stats(&self, tenant_id: Option<&str>) -> Result<Value> {
         let accounts = self.list_cloud_accounts(tenant_id)?;
         let total = accounts.len();
         let enabled = accounts.iter().filter(|a| a.enabled).count();
         let online = accounts
             .iter()
-            .filter(|a| a.status == "online" || a.status == "connected" || a.status == "heartbeat_ok")
+            .filter(|a| a.enabled && matches!(a.status.as_str(), "online" | "connected" | "heartbeat_ok"))
             .count();
-        let error = accounts.iter().filter(|a| a.status == "error").count();
+        let error = accounts.iter().filter(|a| a.needs_attention()).count();
         Ok(serde_json::json!({
             "total_accounts": total,
             "enabled_accounts": enabled,

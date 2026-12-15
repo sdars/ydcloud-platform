@@ -58,7 +58,15 @@ const STATUS_META: Record<string, StatusMeta> = {
   periodic_ok: { label: '周期连接正常', tone: 'success' },
   ok: { label: '运行正常', tone: 'success' },
   need_trust: { label: '待可信验证', tone: 'warning' },
-  trusted_no_token: { label: '设备已信任', tone: 'info' },
+  trusted_no_token: { label: '登录未完成', tone: 'warning' },
+  auth_required: { label: '需重新登录', tone: 'danger' },
+  auth_renewed: { label: '凭据已更新，待确认', tone: 'info' },
+  power_starting: { label: '开机中', tone: 'info' },
+  power_stopping: { label: '关机中', tone: 'warning' },
+  powered_off: { label: '已关机', tone: 'warning' },
+  machine_missing: { label: '未找到绑定桌面', tone: 'danger' },
+  settling: { label: '等待旧连接释放', tone: 'info' },
+  control_error: { label: '云端状态同步异常', tone: 'warning' },
   need_sms: { label: '待短信验证', tone: 'warning' },
   login_failed: { label: '登录失败', tone: 'danger' },
   error: { label: '运行异常', tone: 'danger' },
@@ -224,16 +232,18 @@ export function useFormatters() {
   }
 
   function accountAttention(account: CloudAccount): boolean {
-    return ['error', 'login_failed', 'need_trust', 'need_sms', 'trusted_no_token'].includes(String(account.status))
+    return ['error', 'login_failed', 'need_trust', 'need_sms', 'trusted_no_token', 'auth_required',
+      'control_error', 'powered_off', 'power_stopping', 'machine_missing'].includes(String(account.status))
   }
 
   function accountOnline(account: CloudAccount): boolean {
-    return ['online', 'connected', 'heartbeat_ok', 'ok', 'periodic_ok'].includes(String(account.status))
+    return account.enabled && ['online', 'connected', 'heartbeat_ok'].includes(String(account.status))
   }
 
   function desktopStage(status?: ProtocolDesktopStatus | null): string {
     if (!status) return '尚未建立运行数据'
-    if (status.connected || status.auth_complete) return '桌面会话在线'
+    if (status.connected === false) return '桌面会话已断开'
+    if (status.connected && (status.auth_complete || status.main_linked)) return '桌面会话在线'
     if (status.agent_logon_state === 1) return '桌面代理已登录'
     if (status.main_linked) return '主链路已建立'
     if (status.tls) return '安全通道已建立'

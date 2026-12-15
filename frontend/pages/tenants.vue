@@ -7,7 +7,7 @@ useHead({ title: '租户管理' })
 const { request } = useApi()
 const auth = useAuth()
 const toast = useToast()
-const { formatDate, maskIdentity, statusMeta, safeDisplay } = useFormatters()
+const { formatDate, maskIdentity, statusMeta, safeDisplay, accountOnline } = useFormatters()
 
 type TenantFilter = 'all' | 'active' | 'disabled' | 'admin'
 
@@ -32,7 +32,7 @@ const accountStats = computed(() => {
     const current = map.get(account.tenant_id) || { total: 0, enabled: 0, online: 0 }
     current.total += 1
     if (account.enabled) current.enabled += 1
-    if (['online', 'connected', 'heartbeat_ok'].includes(account.status)) current.online += 1
+    if (accountOnline(account)) current.online += 1
     map.set(account.tenant_id, current)
   }
   return map

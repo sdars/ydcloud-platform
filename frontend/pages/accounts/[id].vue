@@ -188,7 +188,8 @@ async function connectNow() {
   try {
     const updated = await request<CloudAccount>(`/api/accounts/${account.value.id}/connect-now`, { method: 'POST' })
     if (detail.value) detail.value.account = updated
-    toast.success('保活已执行', '账号运行状态已同步')
+    if (updated.status === 'control_error') toast.info('状态上报异常', safeText(updated.last_error))
+    else toast.success('保活已执行', '账号运行状态已同步')
     await refreshAll(false)
   } catch (error: unknown) {
     toast.error('保活未完成', error instanceof Error ? error.message : '请稍后重试')
@@ -217,9 +218,14 @@ async function submitPasswordLogin() {
     if (detail.value) detail.value.account = updated
     passwordOpen.value = false
     passwordValue.value = ''
-    toast.success('密码登录已执行', statusMeta(updated.status).label)
-    if (updated.status === 'need_trust') openVerification('trust')
-    else if (updated.status === 'need_sms') openVerification('two-factor')
+    if (updated.status === 'need_trust' || updated.status === 'need_sms') {
+      toast.info(statusMeta(updated.status).label, '请手动发送并填写验证码')
+      openVerification(updated.status === 'need_trust' ? 'trust' : 'two-factor')
+    } else if (['logged_in', 'ready'].includes(updated.status)) {
+      toast.success('密码登录成功')
+    } else {
+      toast.error('密码登录未完成', safeText(updated.last_error || statusMeta(updated.status).label))
+    }
     await refreshAll(false)
   } catch (error: unknown) {
     passwordError.value = error instanceof Error ? error.message : '密码登录未完成'
@@ -259,7 +265,7 @@ async function handleMachineSelected() {
 function askConfirmation(key: ConfirmKey) {
   menuOpen.value = false
   const map: Record<ConfirmKey, { title: string; message: string; label: string }> = {
-    disable: { title: '停用账号守护', message: '停用后，调度器将不再为该账号执行自动保活，已有会话不会被主动断开。可随时重新开启。', label: '停用守护' },
+    disable: { title: '停用账号守护', message: '停用后，调度器将不再为该账号执行自动保活，并会断开当前桌面会话。可随时重新开启。', label: '停用守护' },
     delete: { title: '删除云账号', message: '删除会停止桌面会话、注销协议运行环境并移除本地运行目录。该操作不可撤销，账号需重新接入才能恢复。', label: '确认删除' },
     shutdown: { title: '确认关闭云桌面', message: '关机请求将直接发送到当前云桌面实例，正在运行的任务可能中断。请确认桌面内没有未保存的工作。', label: '确认关机' },
     restart: { title: '确认重启云桌面', message: '重启会中断当前桌面会话与运行中的任务，随后由云端重新启动实例。', label: '确认重启' },
@@ -510,7 +516,7 @@ usePoll(() => {
       </div>
 
       <div v-else-if="activeTab === 'session'" class="tab-panel">
-        <section class="session-hero" :class="{ 'session-hero--offline': !desktop?.connected && !desktop?.auth_complete }">
+        <section class="session-hero" :class="{ 'session-hero--offline': !desktop?.connected || !(desktop?.auth_complete || desktop?.main_linked) }">
           <div class="session-hero__main">
             <span class="session-pulse"><i /></span>
             <div><p class="eyebrow">DESKTOP SESSION</p><h2>{{ desktopStage(desktop) }}</h2><p>{{ desktop?.auth_stage ? `当前认证阶段：${desktop.auth_stage}` : '会话运行数据来自协议运行时的真实状态。' }}</p></div>

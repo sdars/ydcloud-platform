@@ -4,10 +4,10 @@
 from __future__ import annotations
 
 import argparse
-import glob
+from contextlib import closing
 import json
 import os
-import sys
+import sqlite3
 import time
 import urllib.error
 import urllib.request
@@ -26,10 +26,10 @@ def _load_json(path: Path) -> dict[str, Any]:
 def _checks(account_dir: Path, *, min_uptime: int, max_status_age: int) -> tuple[dict[str, Any], list[str]]:
     holder_dir = account_dir / "desktop_holder"
     status_file = holder_dir / "status.json"
-    state_files = list((account_dir / "state").glob("*.json")) if (account_dir / "state").exists() else []
+    state_file = account_dir / "state" / (account_dir.name + ".json")
     metadata = _load_json(status_file)
     status = metadata.get("status") if isinstance(metadata.get("status"), dict) else {}
-    state = _load_json(state_files[0]) if state_files else {}
+    state = _load_json(state_file)
     now = time.time()
     updated_at = float(metadata.get("updated_at") or 0.0)
     age = max(0.0, now - updated_at) if updated_at else 999999.0
@@ -54,7 +54,11 @@ def _checks(account_dir: Path, *, min_uptime: int, max_status_age: int) -> tuple
         "remote_restart_count": int(state.get("desktop_restart_count") or 0),
     }
     failures: list[str] = []
-    if age > max_status_age:
+    if state.get("auth_required") or not state.get("access_token"):
+        failures.append("login required or unavailable")
+    if not state.get("last_connect_id"):
+        failures.append("no registered desktop connection")
+    if updated_at > now + 1 or age > max_status_age:
         failures.append(f"status is stale ({age:.0f}s)")
     if not report["connected"]:
         failures.append("desktop is not connected")
@@ -77,6 +81,14 @@ def _checks(account_dir: Path, *, min_uptime: int, max_status_age: int) -> tuple
     return report, failures
 
 
+def _enabled_accounts(data_dir: Path):
+    uri = (data_dir / "platform.db").resolve().as_uri() + "?mode=ro"
+    with closing(sqlite3.connect(uri, uri=True, timeout=2)) as db:
+        return db.execute(
+            "SELECT id, status FROM cloud_accounts WHERE enabled=1 ORDER BY id"
+        ).fetchall()
+
+
 def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--url", default=os.environ.get("YD_HEALTH_URL", "http://127.0.0.1:55088/api/health"))
@@ -91,25 +103,36 @@ def main() -> int:
         with urllib.request.urlopen(args.url, timeout=5) as response:
             body = json.loads(response.read().decode("utf-8"))
             result["api"] = response.status == 200 and bool(body.get("ok"))
+            if (body.get("data") or {}).get("desktops_ready") is False:
+                result["failures"].append("enabled desktops are not ready")
     except (urllib.error.URLError, TimeoutError, ValueError):
         result["api"] = False
     if not result["api"]:
         result["failures"].append("health endpoint is unavailable")
 
-    roots = sorted(Path(args.data_dir).glob("runtimes/*"))
-    active = 0
-    for index, root in enumerate(roots, 1):
-        if not (root / "desktop_holder" / "status.json").exists():
-            continue
-        active += 1
-        report, failures = _checks(root, min_uptime=args.min_uptime, max_status_age=args.max_status_age)
+    data_dir = Path(args.data_dir)
+    try:
+        accounts = _enabled_accounts(data_dir)
+    except sqlite3.Error:
+        accounts = []
+        result["failures"].append("cannot read enabled accounts")
+    active = len(accounts)
+    for index, (account_id, account_status) in enumerate(accounts, 1):
+        root = data_dir / "runtimes" / account_id
+        try:
+            report, failures = _checks(root, min_uptime=args.min_uptime, max_status_age=args.max_status_age)
+        except (ValueError, TypeError, OverflowError):
+            report, failures = {}, ["invalid holder metadata"]
+        report["account_status"] = account_status
+        if account_status not in {"online", "connected", "heartbeat_ok"}:
+            failures.append(f"account status: {account_status}")
         report["account"] = f"runtime-{index}"
         report["ok"] = not failures
         report["failures"] = failures
         result["accounts"].append(report)
         result["failures"].extend(f"runtime-{index}: {item}" for item in failures)
     if active == 0:
-        result["failures"].append("no desktop holder status found")
+        result["failures"].append("no enabled accounts")
     result["ok"] = not result["failures"]
 
     if args.json:
@@ -118,9 +141,9 @@ def main() -> int:
         print(f"api={'ok' if result['api'] else 'failed'} accounts={active} ok={str(result['ok']).lower()}")
         for item in result["accounts"]:
             print(
-                f"{item['account']}: connected={item['connected']} uptime={item['session_uptime_sec']}s "
-                f"heartbeats={item['hold_heartbeats']} desync={item['tls_stream_desync']} "
-                f"fail_streak={item['desktop_fail_streak']}"
+                f"{item['account']}: {item['account_status']} connected={item.get('connected')} "
+                f"uptime={item.get('session_uptime_sec', 0)}s heartbeats={item.get('hold_heartbeats', 0)} "
+                f"desync={item.get('tls_stream_desync')} fail_streak={item.get('desktop_fail_streak', 0)}"
             )
         for failure in result["failures"]:
             print(f"FAIL: {failure}")

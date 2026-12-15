@@ -43,10 +43,16 @@ name="${name,,}"
 image="ydcloud-platform:$name"
 # Never send runtime state, environment files, credentials or cached dependencies.
 {
-    git ls-files -z -- Dockerfile .dockerignore docker-compose.yml backend/Cargo.toml backend/Cargo.lock backend/src frontend protocol
+    git ls-files -z -- Dockerfile .dockerignore docker-compose.yml backend/Cargo.toml backend/Cargo.lock backend/src frontend \
+        scripts/protocol-healthcheck.py 'protocol/*.py' 'protocol/*.c' 'protocol/*.h' 'protocol/*.sh'
     git ls-files -oz --exclude-standard -- 'backend/src/*.rs' 'protocol/tests/test_*.py' 'frontend/tests/*.mjs'
 } | tar --exclude='cem_env.json' --exclude='*.env' --exclude='.env*' -cf - --null -T - |
     on_builder "cd '$remote' && mkdir src && tar -xf - -C src"
+
+# The dedicated builder has a provisioned, offline codec bundle. Send only
+# its tracked blob IDs. Never copy local runtime libraries or vendor binaries.
+git ls-files -s -- protocol/ydcloudpc/native/libspicecodec.so protocol/ydcloudpc/vendor/zipdec |
+    awk '$4 !~ /\.c$/ {print $2, $4}' | on_builder "cat > '$remote/codecs.list'"
 
 on_builder "cd '$remote' && bash -se -- '$name' '$image' '$version' '$revision' '$mode'" <<'BUILD'
 set -euo pipefail
@@ -59,7 +65,12 @@ cleanup_build() {
     if docker container inspect "$name" >/dev/null 2>&1; then
         docker stop --time 30 "$name" >/dev/null || result=1
     fi
-    docker buildx rm "$name" >/dev/null || result=1
+    if docker container inspect "$name-codecs" >/dev/null 2>&1; then
+        docker rm -v "$name-codecs" >/dev/null || result=1
+    fi
+    if docker buildx inspect "$name" >/dev/null 2>&1; then
+        docker buildx rm "$name" >/dev/null || result=1
+    fi
     if (( stage == 0 || result != 0 )) && docker image inspect "$image" >/dev/null 2>&1; then
         docker image rm "$image" >/dev/null || result=1
     fi
@@ -69,6 +80,15 @@ trap cleanup_build EXIT
 trap 'exit 130' INT TERM HUP
 cd src
 docker compose config --quiet
+test -s ../codecs.list
+docker create --pull never --name "$name-codecs" --network none ydcloud-platform:buildmachine >/dev/null
+while read -r digest file; do
+    [[ "$file" =~ ^protocol/ydcloudpc/(native/libspicecodec\.so|vendor/zipdec/[a-zA-Z0-9_.-]+)$ ]]
+    docker cp "$name-codecs:/app/$file" "$file"
+    [[ "$(git hash-object "$file")" == "$digest" ]] || { echo "Codec mismatch: $file" >&2; exit 1; }
+done < ../codecs.list
+docker rm -v "$name-codecs" >/dev/null
+echo "Verified builder codecs against source index"
 docker buildx create --driver docker-container --name "$name" --bootstrap >/dev/null
 docker buildx build --builder "$name" --progress plain \
     --build-arg "VERSION=$3" --build-arg "REVISION=$4" \
@@ -78,8 +98,11 @@ if docker image inspect "$image" --format '{{json .Config.Env}}' | grep -q 'ADMI
     echo 'Refusing to release an image with an embedded administrator password' >&2
     exit 1
 fi
+ADMIN_PASSWORD="$(openssl rand -hex 20)"
+export ADMIN_PASSWORD
 docker run -d --rm --network none --name "$name" --tmpfs /data \
-    -e ADMIN_PASSWORD="$(openssl rand -hex 20)" "$image" >/dev/null
+    -e ADMIN_PASSWORD "$image" >/dev/null
+unset ADMIN_PASSWORD
 for attempt in {1..15}; do
     if docker exec "$name" ydcloud-platform --healthcheck 2>/dev/null; then break; fi
     sleep 1

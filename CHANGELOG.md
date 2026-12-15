@@ -1,5 +1,11 @@
 # Changelog
 
+## v1.0.3 — 2026-12-15
+
+- Separate provider login denial, power transitions and desktop failure recovery. Pause for user verification without background SMS or repeated registration.
+- Require fresh login results and pin discovery to the selected desktop. Reuse live registrations in both modes; keep the worker available during teardown.
+- Report enabled desktop readiness separately from process liveness. Use private login input, restrict database permissions and check builder-supplied codecs before packaging.
+
 ## v1.0.2 — 2026-12-13
 
 ### Fixed

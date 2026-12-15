@@ -18,6 +18,7 @@ echo $$ >> starts
 [ "$1" = --worker ] || exit 2
 while IFS= read -r line; do
     printf '%s\n' "$line" >> requests
+    if [ -f reply ]; then cat reply; continue; fi
     case "$line" in
         *bad-reply*) echo invalid; continue ;;
         *crash-now*) exit 3 ;;
@@ -170,4 +171,108 @@ fn only_consecutive_healthy_heartbeats_are_aggregated() {
     assert!(!rows[3].ok);
     assert_eq!(rows[1].detail["control_ok"], false);
     assert_eq!(rows[0].detail["heartbeat_count"], 1);
+}
+
+fn bridge_result(ok: bool, data: Value) -> BridgeResult {
+    BridgeResult { ok, data, message: "test".into() }
+}
+
+#[test]
+fn a_new_verification_cannot_succeed_from_an_old_token_or_an_empty_success() {
+    for action in ["trust_device", "password_login", "sms_login", "two_factor"] {
+        assert_ne!(login_status(&bridge_result(false, json!({"has_token":true})), action), "logged_in");
+        assert_ne!(login_status(&bridge_result(true, json!({})), action), "logged_in");
+        assert_eq!(login_status(&bridge_result(true, json!({"has_token":true})), action), "logged_in");
+    }
+    let challenge = bridge_result(true, json!({"has_token":true,"need_trust":true}));
+    assert_eq!(login_status(&challenge, "password_login"), "need_trust");
+    assert_eq!(tick_status(&bridge_result(true, json!({"action":"connect_hold"}))), "online");
+    assert_eq!(tick_status(&bridge_result(true, json!({"action":"heartbeat","control_ok":false}))), "control_error");
+}
+
+#[tokio::test]
+async fn denied_account_sleeps_through_scheduler_wakes_until_login() {
+    let f = Fixture::new();
+    let a = f.account();
+    let s = &f.state;
+    fs::write(f.root.join("reply"), "{\"ok\":false,\"data\":{\"action\":\"auth_required\"}}\n").unwrap();
+    for _ in 0..4 {
+        assert!(run_due_accounts(s).await.unwrap().is_none());
+    }
+    let paused = s.db.get_cloud_account(&a.id).unwrap().unwrap();
+    assert_eq!(paused.status, "auth_required");
+    assert_eq!(s.db.dashboard_stats(None).unwrap()["error_accounts"], 1);
+    assert!(!s.db.desktops_ready().unwrap());
+    assert_eq!(f.lines("requests").len(), 1);
+    fs::remove_file(f.root.join("reply")).unwrap();
+    let challenge = bridge_result(false, json!({"need_trust": true}));
+    finish_login(s, &paused, "password_login", challenge).await.unwrap();
+    assert!(run_due_accounts(s).await.unwrap().is_none());
+    assert_eq!(f.lines("starts").len(), 1); // no SMS child
+    let login = bridge_result(true, json!({"has_token": true}));
+    let updated = finish_login(s, &paused, "trust_device", login).await.unwrap();
+    assert!(!updated.awaiting_login());
+    {
+        let mut schedule = s.schedule.lock().await;
+        wake_account(s, &mut schedule, &a.id);
+    }
+    assert!(run_due_accounts(s).await.unwrap().is_some());
+    assert_eq!(f.lines("requests").len(), 2);
+    assert_eq!(s.db.dashboard_stats(None).unwrap()["online_accounts"], 1);
+    s.bridge.shutdown().await;
+}
+
+#[tokio::test]
+async fn boot_and_settle_do_not_inherit_past_failure_streaks() {
+    let f = Fixture::new();
+    let a = f.account();
+    let s = &f.state;
+    let mut schedule = s.schedule.lock().await;
+    for (action, delay) in [("power_starting", 30), ("settling", 150), ("powered_off", 300)] {
+        schedule.insert(a.id.clone(), next_run(30, 42, None));
+        let reply = json!({"ok":false,"data":{"action":action, "retry_after":delay}});
+        fs::write(f.root.join("reply"), format!("{reply}\n")).unwrap();
+        let now = Instant::now();
+        run_and_schedule(s, &a, &mut schedule).await.unwrap_err();
+        let next = &schedule[&a.id];
+        assert_eq!(next.failures, 0);
+        assert!(next.at >= now + Duration::from_secs(delay));
+        assert!(next.at <= Instant::now() + Duration::from_secs(delay));
+        assert_eq!(s.db.get_cloud_account(&a.id).unwrap().unwrap().status, action);
+    }
+    s.bridge.shutdown().await;
+}
+
+#[tokio::test]
+async fn readiness_requires_live_fresh_status_for_every_enabled_account() {
+    let f = Fixture::new();
+    let a = f.account();
+    let s = &f.state;
+    run_due_accounts(s).await.unwrap();
+    assert!(!s.db.desktops_ready().unwrap()); // online row, absent holder
+    let dir = s.db.account_runtime_dir(&a.id).join("desktop_holder");
+    fs::create_dir_all(&dir).unwrap();
+    let file = dir.join("status.json");
+    let mut status = json!({"updated_at": Utc::now().timestamp(), "status": {
+        "connected":true, "auth_stage":"holding", "main_linked":true, "ticket_ok":true,
+        "main_init_seen":true, "agent_logon_state":1, "channels_list_seen":true
+    }});
+    fs::write(&file, status.to_string()).unwrap();
+    assert!(s.db.desktops_ready().unwrap());
+    status["updated_at"] = 1.into();
+    fs::write(&file, status.to_string()).unwrap();
+    assert!(!s.db.desktops_ready().unwrap());
+    s.bridge.shutdown().await;
+}
+
+#[tokio::test]
+async fn verification_secrets_are_not_process_arguments_or_environment() {
+    let f = Fixture::new();
+    let script = f.root.join("bridge.sh");
+    fs::write(&script, r#"
+case "$*:$YD_PW" in *fixture-code*|*fixture-input*) exit 2 ;; esac
+case "$(cat)" in *fixture-code*fixture-input*) echo '{"ok":true,"data":{}}' ;; esac
+"#).unwrap();
+    let r = f.state.bridge.two_factor(&f.root, "test", "fixture-code", "fixture-input", None).await.unwrap();
+    assert!(r.ok);
 }
