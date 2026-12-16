@@ -56,21 +56,58 @@ class AuthenticationRequired(RuntimeError):
         self.allow_exchange = allow_exchange
 
 
-def auth_denied(response: Any) -> bool:
+def _auth_decision(response: Any) -> str:
+    """Classify a provider reply, including errors inside a successful HTTP envelope."""
     if not isinstance(response, Mapping):
-        return False
-    if any(str(response.get(key, '')).strip() in ('401', '30002009') for key in ('errorCode', 'code')):
-        return True
-    message = response_message(response).lower().replace(' ', '')
-    return any(x in message for x in ('token失效', 'ticket失效', 'token已失效', 'ticket已失效',
-                                       'token过期', 'ticket过期', 'token已过期', 'ticket已过期',
-                                       '登录已过期', '登录已失效', '登录状态失效', '登录状态已失效'))
+        return ""
+    body = response_body(response)
+    body = body if isinstance(body, Mapping) else {}
+    codes = {str(obj.get(k, "")).strip() for obj in (response, body) for k in ("errorCode", "code")}
+    message = response_message(response)
+    if body is not response:
+        message += " " + response_message(body)
+    message = message.lower().replace(" ", "")
+    issued = is_ok(response) and any(body.get(k) for k in ("accessToken", "token", "accessTicket", "ticket"))
+    # An explicit challenge overrides expiry, even in an HTTP 401. A historical
+    # before-login flag alone does not revoke a successful issuance.
+    if ("30002009" in codes or any(obj.get("needTrust") is True for obj in (response, body))
+            or any(k in message for k in ("可信认证", "可信设备验证"))):
+        return "trust"
+    if "403" in codes or any(k in message for k in (
+        "异地登录", "其他设备登录", "强制下线", "禁止登录", "禁止访问", "账号锁定", "账号冻结",
+        "账号停用", "账号已锁定", "账号已冻结", "账号已停用", "forbidden", "accessdenied",
+    )):
+        return "blocked"
+    if not issued and body.get("isCurrentDeviceTrustBeforeLogin") is False:
+        return "trust"
+    if (any(obj.get("needSms") is True for obj in (response, body))
+            or (not issued and body.get("code") and body.get("refreshCode"))
+            or any(k in message for k in ("二次验证", "双因子", "短信验证", "验证码登录", "mfa", "two-factor"))):
+        return "sms"
+    if codes - {"", "0", "200", "401", "success", "None"} and "401" in codes:
+        return "blocked"
+    if any(k in message for k in ("token失效", "ticket失效", "token已失效", "ticket已失效",
+                                  "token过期", "ticket过期", "token已过期", "ticket已过期",
+                                  "登录已过期", "登录已失效", "登录状态失效", "登录状态已失效",
+                                  "tokenexpired", "ticketexpired")):
+        return "expired"
+    if "401" in codes:
+        # A plain business 401 is the provider’s invalid-ticket reply. Do not
+        # infer expiry from a gateway page or an unrecognized denial reason.
+        return "blocked" if message else "expired"
+    return ""
+
+
+def auth_denied(response: Any) -> bool:
+    return bool(_auth_decision(response))
 
 
 def require_authorized(response: Any) -> None:
-    if auth_denied(response):
-        challenge = any(str(response.get(key, "")).strip() == "30002009" for key in ("errorCode", "code"))
-        raise AuthenticationRequired("云账号登录已失效，请重新登录", allow_exchange=not challenge)
+    decision = _auth_decision(response)
+    if decision == "expired":
+        raise AuthenticationRequired("云账号登录已失效，请重新登录", allow_exchange=True)
+    if decision:
+        raise AuthenticationRequired("云端要求人工验证或拒绝访问，请检查账号权限")
 
 
 class DesktopUnavailable(RuntimeError):
@@ -133,21 +170,23 @@ class CloudPcProtocolClient:
         body = response_body(resp)
         body = body if isinstance(body, Mapping) else {}
         message = response_message(resp)
-        code = str(resp.get("errorCode", "")) if isinstance(resp, Mapping) else ""
-        issued = any(body.get(k) for k in ("accessToken", "token", "accessTicket", "ticket"))
-        completed = verification and is_ok(resp) and issued
-        trust = code == "30002009" or (not completed and (
-            body.get("isCurrentDeviceTrustBeforeLogin") is False or "可信认证" in message))
-        sms = bool(body.get("code") and body.get("refreshCode") and not issued)
+        decision = _auth_decision(resp)
+        # Password authentication may still require trust before a ticket can be used.
+        trust = decision == "trust" or (
+            not decision and not verification and body.get("isCurrentDeviceTrustBeforeLogin") is False
+            and not (body.get("accessToken") or body.get("token"))
+        )
+        sms = decision == "sms"
+        accepted = is_ok(resp) and not (trust or decision)
         self.state.access_token = self.state.access_ticket = None
         self.state.last_login_response = None
-        if trust or sms or is_ok(resp):
+        if trust or sms or accepted:
             self.state.code = self.state.refresh_code = None
             self._update_state_from_response(resp)
         if trust or sms:
             self.state.access_token = self.state.access_ticket = None
             self.state.last_login_response = None
-        success = is_ok(resp) and not (trust or sms) and bool(self.state.access_token or self.state.access_ticket)
+        success = accepted and bool(self.state.access_token or self.state.access_ticket)
         return LoginResult(ok=success, state=self.state, raw=resp, need_sms=trust or sms,
                            need_trust=trust, message=message)
 

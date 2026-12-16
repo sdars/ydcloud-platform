@@ -330,6 +330,16 @@ impl ProtocolBridge {
         self.run(runtime_dir, account_id, "stop-session", &[account_id], None).await
     }
 
+    // Keep routine ticks credential-free. Only a one-shot recovery request
+    // uses the existing worker pipe, never argv, the environment or logs.
+    pub async fn recover_login(&self, runtime_dir: &Path, id: &str, password: &str) -> Result<BridgeResult> {
+        let day = chrono::Local::now().format("%Y-%m-%d").to_string();
+        self.request(json!({
+            "command": "recover-login", "runtime": runtime_dir, "account_id": id,
+            "log_dir": self.log_root.join(day).join(id), "password": password,
+        })).await
+    }
+
     pub async fn keepalive_tick(&self, runtime_dir: &Path, account: &CloudAccount) -> Result<BridgeResult> {
         self.account_request("keepalive-tick", runtime_dir, account).await
     }

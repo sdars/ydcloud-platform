@@ -32,7 +32,7 @@ def _checks(account_dir: Path, *, min_uptime: int, max_status_age: int) -> tuple
     state = _load_json(state_file)
     now = time.time()
     updated_at = float(metadata.get("updated_at") or 0.0)
-    age = max(0.0, now - updated_at) if updated_at else 999999.0
+    age = max(0.0, now - updated_at) if updated_at else None
     uptime = int(status.get("session_uptime_sec") or 0)
     heartbeats = int(status.get("hold_heartbeats") or 0)
     report = {
@@ -40,7 +40,7 @@ def _checks(account_dir: Path, *, min_uptime: int, max_status_age: int) -> tuple
         "auth_stage": str(status.get("auth_stage") or ""),
         "session_uptime_sec": uptime,
         "hold_heartbeats": heartbeats,
-        "status_age_sec": round(age, 1),
+        "status_age_sec": round(age, 1) if age is not None else None,
         "main_linked": bool(status.get("main_linked")),
         "ticket_ok": bool(status.get("ticket_ok")),
         "main_init_seen": bool(status.get("main_init_seen")),
@@ -58,6 +58,11 @@ def _checks(account_dir: Path, *, min_uptime: int, max_status_age: int) -> tuple
         failures.append("login required or unavailable")
     if not state.get("last_connect_id"):
         failures.append("no registered desktop connection")
+    if age is None:
+        failures.append("holder status is missing or invalid")
+        if not report["connected"]:
+            failures.append("desktop is not connected")
+        return report, failures
     if updated_at > now + 1 or age > max_status_age:
         failures.append(f"status is stale ({age:.0f}s)")
     if not report["connected"]:

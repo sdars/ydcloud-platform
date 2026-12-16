@@ -60,6 +60,7 @@ const STATUS_META: Record<string, StatusMeta> = {
   need_trust: { label: '待可信验证', tone: 'warning' },
   trusted_no_token: { label: '登录未完成', tone: 'warning' },
   auth_required: { label: '需重新登录', tone: 'danger' },
+  auth_expired: { label: '登录已过期，待恢复', tone: 'warning' },
   auth_renewed: { label: '凭据已更新，待确认', tone: 'info' },
   power_starting: { label: '开机中', tone: 'info' },
   power_stopping: { label: '关机中', tone: 'warning' },
@@ -79,6 +80,7 @@ const ACTION_LABELS: Record<string, string> = {
   create: '创建云账号',
   init: '初始化运行环境',
   password_login: '密码登录',
+  recover_login: '守护恢复登录',
   sms_login: '短信登录',
   send_sms: '发送验证码',
   auto_send_trust_sms: '发送可信验证码',
@@ -103,6 +105,7 @@ const CHANNEL_LABELS: Record<number, string> = {
 }
 
 const DETAIL_LABELS: Record<string, string> = {
+  last_close_kind: '最近断开原因', last_close_at: '最近断开时间', last_close_heartbeats: '断开前心跳数',
   need_sms: '需要短信验证', need_trust: '需要可信设备验证', has_token: '访问凭据',
   has_ticket: '访问票据', mobile: '绑定手机', verify: '票据换取', raw: '上游响应',
   connect_id: '连接标识', desktop: '桌面会话', desktop_start: '桌面启动',
@@ -140,7 +143,7 @@ const DETAIL_LABELS: Record<string, string> = {
 }
 
 export function useFormatters() {
-  function formatDate(value?: string | null, withTime = true): string {
+  function formatDate(value?: string | number | null, withTime = true): string {
     if (!value) return '—'
     const parsed = new Date(value)
     if (Number.isNaN(parsed.getTime())) return '—'
@@ -232,8 +235,16 @@ export function useFormatters() {
   }
 
   function accountAttention(account: CloudAccount): boolean {
-    return ['error', 'login_failed', 'need_trust', 'need_sms', 'trusted_no_token', 'auth_required',
-      'control_error', 'powered_off', 'power_stopping', 'machine_missing'].includes(String(account.status))
+    return loginPaused(account.status) || ['error', 'auth_expired', 'control_error', 'powered_off',
+      'power_stopping', 'machine_missing'].includes(account.status)
+  }
+
+  function loginPaused(status?: string): boolean {
+    return ['login_failed', 'need_trust', 'need_sms', 'trusted_no_token', 'auth_required'].includes(status || '')
+  }
+
+  function closeKind(kind?: string): string {
+    return kind === 'peer_closed' ? '对端关闭 TLS 连接' : '桌面连接中断'
   }
 
   function accountOnline(account: CloudAccount): boolean {
@@ -263,6 +274,8 @@ export function useFormatters() {
 
     function readable(value: unknown, key = ''): string {
       if (value === null || value === undefined || value === '') return '—'
+      if (key === 'last_close_kind') return closeKind(String(value))
+      if (key === 'last_close_at') return formatDate(Number(value) * 1000)
       if (typeof value === 'boolean') return value ? '是' : '否'
       if (typeof value === 'number') return new Intl.NumberFormat('zh-CN').format(value)
       if (typeof value === 'string') {
@@ -303,6 +316,6 @@ export function useFormatters() {
   return {
     formatDate, relativeTime, statusMeta, actionLabel, channelLabel, modeLabel,
     authTypeLabel, maskPhone, maskIdentity, maskIdentifier, formatBytes, safeText, safeDisplay,
-    accountAttention, accountOnline, desktopStage, detailRows, logSummary
+    accountAttention, accountOnline, loginPaused, closeKind, desktopStage, detailRows, logSummary
   }
 }

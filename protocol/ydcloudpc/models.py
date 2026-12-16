@@ -112,6 +112,9 @@ class SessionState:
     # A renewed ticket must be accepted before another automatic exchange.
     auth_refresh_pending: bool = False
     auth_required: bool = False
+    # Only a confirmed expiry can arm a single, normal password sign-in.
+    password_recovery_allowed: bool = False
+    last_password_recovery_at: float = 0.0
 
     def to_json(self) -> dict[str, Any]:
         return asdict(self)

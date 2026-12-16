@@ -19,7 +19,7 @@ const auth = useAuth()
 const toast = useToast()
 const {
   formatDate, relativeTime, statusMeta, modeLabel, authTypeLabel, maskIdentity,
-  maskIdentifier, maskPhone, formatBytes, channelLabel, desktopStage, actionLabel, logSummary, safeText, safeDisplay
+  loginPaused, closeKind, maskIdentifier, maskPhone, formatBytes, channelLabel, desktopStage, actionLabel, logSummary, safeText, safeDisplay
 } = useFormatters()
 
 const accountId = computed(() => String(route.params.id || ''))
@@ -81,7 +81,7 @@ const recommendedVerify = computed<VerifyMode | 'password' | ''>(() => {
   if (!account.value) return ''
   if (account.value.status === 'need_trust') return 'trust'
   if (account.value.status === 'need_sms') return 'two-factor'
-  if (!protocolState.value?.has_token) return 'password'
+  if (loginPaused(account.value.status) || !protocolState.value?.has_token) return account.value.auth_type === 'sms' ? 'sms' : 'password'
   return ''
 })
 const hasMachine = computed(() => Boolean(account.value?.machine_id))
@@ -189,6 +189,7 @@ async function connectNow() {
     const updated = await request<CloudAccount>(`/api/accounts/${account.value.id}/connect-now`, { method: 'POST' })
     if (detail.value) detail.value.account = updated
     if (updated.status === 'control_error') toast.info('状态上报异常', safeText(updated.last_error))
+    else if (['logged_in', 'ready'].includes(updated.status)) toast.info('已登录', '等待下次守护确认桌面连接')
     else toast.success('保活已执行', '账号运行状态已同步')
     await refreshAll(false)
   } catch (error: unknown) {
@@ -233,6 +234,12 @@ async function submitPasswordLogin() {
   } finally {
     clearBusy()
   }
+}
+
+function resumeLogin() {
+  const mode = recommendedVerify.value
+  if (mode && mode !== 'password') openVerification(mode)
+  else openPasswordLogin()
 }
 
 function openVerification(mode: VerifyMode) {
@@ -401,12 +408,15 @@ usePoll(() => {
             <div class="detail-meta">
               <span><AppIcon name="pulse" :size="13" />{{ modeLabel(account.mode) }} · {{ account.interval_seconds }} 秒</span>
               <span><AppIcon name="clock" :size="13" />最近运行 {{ relativeTime(account.last_run_at) }}</span>
-              <span :class="{ 'meta-warning': !account.enabled }"><AppIcon name="shield" :size="13" />{{ account.enabled ? '守护已开启' : '守护已停用' }}</span>
+              <span :class="{ 'meta-warning': !account.enabled }"><AppIcon name="shield" :size="13" />{{ !account.enabled ? '守护已停用' : loginPaused(account.status) ? '守护已暂停' : '守护已开启' }}</span>
             </div>
           </div>
         </div>
         <div class="detail-hero__actions">
-          <button class="btn btn--secondary" type="button" :disabled="Boolean(actionBusy) || refreshing" @click="connectNow">
+          <button v-if="loginPaused(account.status)" class="btn btn--accent" type="button" :disabled="Boolean(actionBusy) || refreshing" @click="resumeLogin">
+            <AppIcon name="shield" :size="15" />{{ recommendedVerify === 'password' ? '重新登录' : '完成验证' }}
+          </button>
+          <button v-else class="btn btn--secondary" type="button" :disabled="Boolean(actionBusy) || refreshing" @click="connectNow">
             <span v-if="actionBusy === 'connect-now'" class="spinner spinner--dark" /><AppIcon v-else name="pulse" :size="15" />立即保活
           </button>
           <button class="btn btn--secondary detail-edit" type="button" @click="editOpen = true"><AppIcon name="edit" :size="15" />编辑</button>
@@ -424,7 +434,15 @@ usePoll(() => {
       </section>
 
       <div v-if="errorMessage" class="inline-error" role="status"><AppIcon name="alert" :size="16" /><span>{{ errorMessage }}</span><button type="button" @click="refreshAll(false)">重试</button></div>
-      <div v-if="account.last_error" class="account-error-note" role="status"><AppIcon name="alert" :size="16" /><div><strong>最近一次运行未完成</strong><p>{{ safeText(account.last_error) }}</p></div></div>
+      <div v-if="loginPaused(account.status) || account.last_error" class="account-error-note" role="status">
+        <AppIcon name="alert" :size="16" />
+        <div>
+          <strong>{{ loginPaused(account.status) ? '登录待确认，暂时无法查询电源状态' : '最近一次运行未完成' }}</strong>
+          <p v-if="account.last_error">{{ safeText(account.last_error) }}</p>
+          <p v-if="loginPaused(account.status) && account.enabled">登录中断不代表已关机。完成登录验证后，守护会自动继续。</p>
+          <p v-if="desktop?.last_close_at">最近一次断开：{{ formatDate(desktop.last_close_at * 1000) }} · {{ closeKind(desktop.last_close_kind) }} · 此前心跳 {{ desktop.last_close_heartbeats }} 次</p>
+        </div>
+      </div>
 
       <nav class="detail-tabs" role="tablist" aria-label="账号详情分区">
         <button v-for="tab in tabs" :key="tab.key" type="button" role="tab" :aria-selected="activeTab === tab.key" :class="{ 'detail-tab--active': activeTab === tab.key }" @click="selectTab(tab.key)">

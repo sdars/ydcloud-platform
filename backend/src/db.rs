@@ -56,7 +56,7 @@ impl CloudAccount {
 
     fn needs_attention(&self) -> bool {
         self.awaiting_login() || matches!(self.status.as_str(),
-            "error" | "control_error" | "powered_off" | "power_stopping" | "machine_missing")
+            "error" | "auth_expired" | "control_error" | "powered_off" | "power_stopping" | "machine_missing")
     }
 }
 
@@ -419,6 +419,17 @@ impl Db {
             )
             .optional()?;
         Ok(pw.flatten())
+    }
+
+    pub fn recovery_password(&self, id: &str) -> Result<Option<String>> {
+        let conn = self.conn.lock().map_err(|_| anyhow!("db lock"))?;
+        Ok(conn.query_row(
+            "SELECT a.password_enc FROM cloud_accounts a JOIN tenants t ON t.id=a.tenant_id
+             WHERE a.id=?1 AND a.enabled=1 AND t.status='active' AND a.auth_type='password'
+               AND a.status NOT IN ('auth_required','need_trust','need_sms','login_failed','trusted_no_token')
+               AND length(a.password_enc)>0",
+            params![id], |row| row.get(0),
+        ).optional()?)
     }
 
     pub fn list_cloud_accounts(&self, tenant_id: Option<&str>) -> Result<Vec<CloudAccount>> {

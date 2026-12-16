@@ -16,7 +16,7 @@ from .crypto import build_encrypted_post_body, build_signed_path, decode_encrypt
 from .env_config import CemEnvironment
 from .redaction import redact
 from .service import (CHECK_USER_PASSWORD_PATH, CHECK_VERIFICATION_CODE_PATH, RESOURCE_OPERATE_PATH,
-                      SET_SHUTDOWN_TIME_PATH, TRANSFER_RESOURCE_PATH, VERIFY_ACCESS_TICKET_PATH, is_ok)
+                      SET_SHUTDOWN_TIME_PATH, TRANSFER_RESOURCE_PATH, VERIFY_ACCESS_TICKET_PATH, auth_denied, is_ok)
 
 
 _AUTH_PATHS = {LOGIN_VERIFY_PATH, SEND_VERIFY_SMS_PATH, TRUST_DEVICE_PATH, VERIFY_SMS_PATH,
@@ -106,11 +106,22 @@ class CemHttpTransport:
             parsed = resp.json()
         except Exception:
             parsed = {"rawText": resp.text}
-        if resp.status_code == 401:
-            # Some gateways return an empty body or HTML on denial.
-            parsed = {"errorCode": 401, "errorMessage": "云账号登录已失效"}
-        elif decrypt and isinstance(parsed, dict) and "params" in parsed:
-            parsed = decode_encrypted_response(parsed, self.env.key_pair())
+        if decrypt and isinstance(parsed, dict) and "params" in parsed:
+            try:
+                parsed = decode_encrypted_response(parsed, self.env.key_pair())
+            except Exception:
+                if resp.status_code not in (401, 403):
+                    raise
+                parsed = None
+        if resp.status_code in (401, 403):
+            # Never promote an HTML gateway denial to a renewable expiry.
+            # Retain provider challenge fields for interactive verification.
+            if not isinstance(parsed, dict) or "rawText" in parsed:
+                parsed = {"errorCode": resp.status_code, "errorMessage": "访问被拒绝，请手动确认登录"}
+            elif resp.status_code == 403 or not auth_denied(parsed) or is_ok(parsed):
+                parsed = {**parsed, "errorCode": resp.status_code}
+                if not any(parsed.get(k) for k in ("message", "errorMessage", "msg")):
+                    parsed["errorMessage"] = "访问被拒绝，请手动确认登录"
         rr = RealResponse(path=path, signed_path=signed_path, status_code=resp.status_code, request=data, response=parsed, headers=dict(resp.headers))
         self._write_log(rr)
         return rr
@@ -128,7 +139,7 @@ class CemHttpTransport:
             "path": rr.path,
             "statusCode": rr.status_code,
         }
-        if rr.path in _AUTH_PATHS:
+        if rr.path in _AUTH_PATHS or rr.status_code in (401, 403) or auth_denied(rr.response):
             record["ok"] = is_ok(rr.response)
             if isinstance(rr.response, dict):
                 record["errorCode"] = rr.response.get("errorCode")

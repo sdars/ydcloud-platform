@@ -51,7 +51,8 @@ Failure uses a non-2xx HTTP status and:
 
 | Method | Path | Request | Data |
 |---|---|---|---|
-| GET | `/api/health` | none | `{service,time}` |
+| GET | `/api/health` | none | `{service,time,desktops_ready}`; process liveness |
+| GET | `/api/ready` | none | `{desktops_ready:true}` or HTTP 503; alert only, not a restart probe |
 | POST | `/api/auth/register` | `{username,password,display_name?}` | `Tenant` |
 | POST | `/api/auth/login` | `{username,password,remember?}` | `{token,tenant}` + cookie |
 
@@ -179,7 +180,7 @@ id, tenant_id, account_id, action, ok, message, detail, created_at
 `protocol.data` can contain:
 
 ```text
-account, device, state {has_token,has_ticket,mobile,server_login_uid,
+account, device, state {has_token,has_ticket,auth_required,mobile,server_login_uid,
 last_connect_id,client_login_uid}, desktop {connected,auth_stage,step2_code,
 tls,ice_sent,proxy_mode,main_linked,ticket_ok,main_init_seen,agent_logon_sent,
 agent_logon_state,channels_list_seen,auth_complete,display_mode,
@@ -191,7 +192,7 @@ file_xfer_incoming,file_xfer_bytes_out,file_xfer_bytes_in,
 clipboard_text_len,clipboard_png_len,clipboard_offer_text_len,
 clipboard_offer_png_len,remote_clipboard_types,clipboard_requests,
 clipboard_grab_count,agent_caps_words,channel_rx_counts,logon_type,
-secondary_channels}
+secondary_channels,last_close_kind,last_close_at,last_close_heartbeats}
 ```
 
 ## Account and job states
@@ -200,7 +201,15 @@ Account state values seen in backend/bridge code include:
 
 `created`, `logged_in`, `need_trust`, `trusted_no_token`, `need_sms`,
 `login_failed`, `ready`, `enabled`, `disabled`, `online`, `connected`,
-`periodic_ok`, `heartbeat_ok`, `ok`, `error`.
+`periodic_ok`, `heartbeat_ok`, `ok`, `error`, `auth_expired`, `auth_required`,
+`auth_renewed`, `power_starting`, `power_stopping`, `powered_off`, `machine_missing`,
+`settling`, `control_error`.
+
+`last_close_at` is a Unix timestamp in seconds for the most recent recorded transport
+disconnect, not a power event. `need_trust`, `need_sms`, `auth_required` and login
+failures suspend scheduling until interactive login. `auth_expired` may be recovered
+once with a configured password (`recover_login`). `logged_in` and `auth_renewed`
+do not mean the desktop is online. No power action or SMS is sent by the scheduler.
 
 The frontend maps these to human-readable Chinese status labels without hiding
 the underlying value in a debug details drawer.
@@ -213,7 +222,7 @@ the underlying value in a debug details drawer.
 - Both modes hold the live desktop when possible and share the same durable
   failure streak/retry deadline. A short interval cannot bypass protocol
   backoff; `persistent` only changes the normal keepalive cadence.
-- `connect-now` runs one real keepalive tick immediately.
+- `connect-now` requests one tick, subject to login, teardown and recovery gates.
 
 ## Frontend state requirements
 

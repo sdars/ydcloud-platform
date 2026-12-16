@@ -77,6 +77,20 @@ class WorkerTests(unittest.TestCase):
                 self.run_request("keepalive-tick", settings=settings)
             self.assertEqual(close.call_count, 2)
 
+    def test_worker_recovery_reloads_state_never_retries_sms_or_retains_user_input(self):
+        self.store.save_state("sample", SessionState(auth_required=True, password_recovery_allowed=True))
+        with patch("requests.Session.close", autospec=True) as close, patch.object(
+            CemHttpTransport, "post", return_value=Mock(response={"errorCode": "30002009"})
+        ) as post:
+            first = self.run_request("recover-login", password="sample-entry")
+            self.assertFalse(first["ok"])
+            self.assertTrue(first["data"]["need_trust"])
+            self.assertNotIn("sample-entry", str(first))
+            self.assertFalse(self.run_request("recover-login", password="sample-entry")["ok"])
+            self.assertEqual(post.call_count, 1)
+            self.assertEqual(close.call_count, 2)
+        self.assertTrue(self.run_request("status")["data"]["state"]["auth_required"])
+
     def test_worker_error_closes_transport(self):
         with patch("requests.Session.close", autospec=True) as close, self.assertRaises(FileNotFoundError):
             self.run_request("keepalive-tick", account_id="missing")

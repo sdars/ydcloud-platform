@@ -4,7 +4,7 @@ import { usePoll } from '../composables/usePoll.ts'
 import { useFormatters } from '../composables/useFormatters.ts'
 
 const fmt = useFormatters()
-for (const status of ['auth_required', 'need_trust', 'need_sms', 'powered_off', 'machine_missing', 'control_error']) {
+for (const status of ['auth_expired', 'auth_required', 'need_trust', 'need_sms', 'powered_off', 'machine_missing', 'control_error']) {
   assert.equal(fmt.accountAttention({ status }), true)
   assert.equal(fmt.accountOnline({ status, enabled: true }), false)
   assert.notEqual(fmt.statusMeta(status).label, status)
@@ -13,6 +13,18 @@ assert.equal(fmt.accountOnline({ status: 'online', enabled: false }), false)
 assert.equal(fmt.accountOnline({ status: 'online', enabled: true }), true)
 assert.equal(fmt.accountOnline({ status: 'ok', enabled: true }), false)
 assert.equal(fmt.desktopStage({ connected: false, auth_complete: true, main_linked: true }), '桌面会话已断开')
+
+for (const status of ['auth_required', 'need_trust', 'need_sms', 'login_failed', 'trusted_no_token']) {
+  assert.equal(fmt.loginPaused(status), true)
+}
+for (const status of ['auth_expired', 'auth_renewed', 'logged_in', 'powered_off']) {
+  assert.equal(fmt.loginPaused(status), false)
+  assert.equal(fmt.accountOnline({ status, enabled: true }), false)
+}
+assert.equal(fmt.actionLabel('recover_login'), '守护恢复登录')
+const evidence = fmt.detailRows({ last_close_kind: 'peer_closed', last_close_at: 1797393869 })
+assert.equal(evidence[0].value, '对端关闭 TLS 连接')
+assert.equal(evidence[1].value, fmt.formatDate(1797393869000))
 
 let mount, unmount, callback, delay, release
 let calls = 0

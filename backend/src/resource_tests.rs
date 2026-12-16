@@ -52,6 +52,39 @@ echo $$ >> exits
             Some("machine"), None, None, None, None, None, None, None, None).unwrap()
     }
 
+    fn recovery_fixture(&self, reply: &str) -> CloudAccount {
+        let a = self.account();
+        fs::write(self.root.join("recovery"), format!("{reply}\n")).unwrap();
+        // Record only the commands. Neither the invocation nor the regular
+        // heartbeat may contain the simulated login secret.
+        fs::write(self.root.join("bridge.sh"), r#"
+cd "$(dirname "$0")" || exit 1
+case "$*" in *fixture-input*) exit 2 ;; esac
+echo $$ >> starts
+[ "$1" = --worker ] || exit 2
+while IFS= read -r line; do
+    case "$line" in
+        *recover-login*fixture-input*)
+            echo recover-login >> requests
+            [ -s recovery ] || exit 3
+            cat recovery
+            touch confirmed ;;
+        *fixture-input*) exit 4 ;;
+        *keepalive-tick*)
+            echo keepalive-tick >> requests
+            if [ -f confirmed ]; then
+                echo '{"ok":true,"data":{"action":"heartbeat","control_ok":true}}'
+            else
+                echo '{"ok":false,"data":{"action":"auth_required","password_recovery":true}}'
+            fi ;;
+        *) exit 5 ;;
+    esac
+done
+"#).unwrap();
+        self.state.db.update_cloud_account(&a.id, None, None, None, None, Some("fixture-input"),
+            None, None, None, None, None, None, None, None, None).unwrap()
+    }
+
     async fn wait_for_lines(&self, file: &str, count: usize) {
         tokio::time::timeout(Duration::from_secs(3), async {
             while self.lines(file).len() < count {
@@ -250,6 +283,8 @@ async fn readiness_requires_live_fresh_status_for_every_enabled_account() {
     let s = &f.state;
     run_due_accounts(s).await.unwrap();
     assert!(!s.db.desktops_ready().unwrap()); // online row, absent holder
+    assert_eq!(readiness(State(s.clone())).await.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(health(State(s.clone())).await.into_response().status(), StatusCode::OK);
     let dir = s.db.account_runtime_dir(&a.id).join("desktop_holder");
     fs::create_dir_all(&dir).unwrap();
     let file = dir.join("status.json");
@@ -259,9 +294,87 @@ async fn readiness_requires_live_fresh_status_for_every_enabled_account() {
     }});
     fs::write(&file, status.to_string()).unwrap();
     assert!(s.db.desktops_ready().unwrap());
+    assert_eq!(readiness(State(s.clone())).await.status(), StatusCode::OK);
+    assert_eq!(f.lines("requests").len(), 1); // neither probe wakes the worker
     status["updated_at"] = 1.into();
     fs::write(&file, status.to_string()).unwrap();
     assert!(!s.db.desktops_ready().unwrap());
+    s.bridge.shutdown().await;
+}
+
+#[tokio::test]
+async fn expired_login_is_recovered_once_without_replaying_a_tick_or_reporting_online() {
+    let f = Fixture::new();
+    let a = f.recovery_fixture(r#"{"ok":true,"data":{"has_token":true}}"#);
+    let s = &f.state;
+    let denial = bridge_result(false, json!({"action":"auth_required","password_recovery":true}));
+    let expired = sync_discovery(s, &a, &denial).unwrap();
+    assert_eq!(expired.status, "auth_expired");
+    assert_eq!(s.db.dashboard_stats(None).unwrap()["error_accounts"], 1);
+    let next = run_due_accounts(s).await.unwrap().unwrap();
+    assert!(next >= Instant::now() + Duration::from_secs(25));
+    let updated = s.db.get_cloud_account(&a.id).unwrap().unwrap();
+    assert_eq!(updated.status, "logged_in");
+    assert!(updated.last_ok_at.is_none());
+    assert!(!s.db.desktops_ready().unwrap());
+    assert_eq!(run_due_accounts(s).await.unwrap(), Some(next));
+    assert_eq!(f.lines("requests"), ["keepalive-tick", "recover-login"]);
+    s.schedule.lock().await.clear();
+    assert!(run_due_accounts(s).await.unwrap().is_some());
+    assert_eq!(s.db.get_cloud_account(&a.id).unwrap().unwrap().status, "online");
+    assert_eq!(f.lines("starts").len(), 1);
+    assert_eq!(f.lines("requests"), ["keepalive-tick", "recover-login", "keepalive-tick"]);
+    let logs = s.db.list_job_logs(None, Some(&a.id), 10).unwrap();
+    assert!(!serde_json::to_string(&logs).unwrap().contains("fixture-input"));
+    s.bridge.shutdown().await;
+}
+
+#[tokio::test]
+async fn failed_recovery_challenge_and_lost_reply_park_until_interactive_login() {
+    for (reply, status) in [
+        (r#"{"ok":false,"data":{"need_trust":true,"need_sms":true}}"#, "need_trust"),
+        (r#"{"ok":false,"data":{"need_sms":true}}"#, "need_sms"),
+        (r#"{"ok":false,"data":{}}"#, "login_failed"),
+        ("", "login_failed"),
+    ] {
+        let f = Fixture::new();
+        let a = f.recovery_fixture(reply);
+        if reply.is_empty() { fs::remove_file(f.root.join("recovery")).unwrap(); }
+        let s = &f.state;
+        assert!(run_due_accounts(s).await.unwrap().is_none());
+        assert_eq!(s.db.get_cloud_account(&a.id).unwrap().unwrap().status, status);
+        assert!(s.db.recovery_password(&a.id).unwrap().is_none());
+        s.bridge.shutdown().await;
+        for _ in 0..3 {
+            s.schedule.lock().await.clear();
+            assert!(run_due_accounts(s).await.unwrap().is_none());
+        }
+        assert_eq!(f.lines("requests"), ["keepalive-tick", "recover-login"]);
+        assert_eq!(f.lines("starts").len(), 1);
+    }
+}
+
+#[tokio::test]
+async fn saved_login_never_applies_to_ineligible_accounts_or_ambiguous_denials() {
+    let f = Fixture::new();
+    let a = f.recovery_fixture(r#"{"ok":true,"data":{"has_token":true}}"#);
+    let s = &f.state;
+    let rejected = bridge_result(false, json!({"action":"auth_required","password_recovery":true}));
+    for ineligible in [CloudAccount { enabled: false, ..a.clone() },
+                       CloudAccount { has_password: false, ..a.clone() },
+                       CloudAccount { machine_id: None, ..a.clone() },
+                       CloudAccount { auth_type: "sms".into(), ..a.clone() },
+                       CloudAccount { status: "need_trust".into(), ..a.clone() }] {
+        assert!(!password_recovery_requested(&ineligible, &rejected));
+    }
+    for data in [json!({"action":"auth_required","password_recovery":true,"need_sms":true}),
+                 json!({"action":"control_error","needs_login":true}), json!({"action":"auth_required"})] {
+        assert!(!password_recovery_requested(&a, &bridge_result(false, data)));
+    }
+    s.db.set_tenant_status(&a.tenant_id, "disabled").unwrap();
+    assert!(s.db.recovery_password(&a.id).unwrap().is_none());
+    assert!(run_due_accounts(s).await.unwrap().is_none());
+    assert_eq!(f.lines("requests"), ["keepalive-tick"]);
     s.bridge.shutdown().await;
 }
 

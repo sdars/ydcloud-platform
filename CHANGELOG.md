@@ -1,5 +1,11 @@
 # Changelog
 
+## v1.0.4 — 2026-12-16
+
+- Separate transport disconnects from account logout and cloud power state. Check the bound desktop before retiring a stale registration, and retain the registration on unconfirmed release.
+- For an expired session, allow one normal saved-password login for eligible accounts after ticket recovery is exhausted. Never replay the interrupted operation. Stop on verification, unknown outcomes, or policy denial.
+- Expose `/api/ready` separately from liveness, show the most recent disconnect in the console, and direct paused accounts to manual verification.
+
 ## v1.0.3 — 2026-12-15
 
 - Separate provider login denial, power transitions and desktop failure recovery. Pause for user verification without background SMS or repeated registration.

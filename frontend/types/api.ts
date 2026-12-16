@@ -71,6 +71,9 @@ export interface ProtocolSecondaryChannel {
 
 export interface ProtocolDesktopStatus {
   connected?: boolean
+  last_close_kind?: "peer_closed" | "transport_closed"
+  last_close_at?: number
+  last_close_heartbeats?: number
   auth_stage?: string
   step2_code?: number
   tls?: boolean
@@ -120,6 +123,7 @@ export interface ProtocolDesktopStatus {
 
 export interface ProtocolState {
   has_token?: boolean
+  auth_required?: boolean
   has_ticket?: boolean
   mobile?: string | null
   server_login_uid?: string | null

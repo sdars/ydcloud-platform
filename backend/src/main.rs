@@ -212,6 +212,14 @@ async fn health(State(state): State<AppState>) -> impl IntoResponse {
               "desktops_ready": state.db.desktops_ready().unwrap_or(false)}))
 }
 
+async fn readiness(State(state): State<AppState>) -> Response {
+    if state.db.desktops_ready().unwrap_or(false) {
+        ok(json!({"desktops_ready": true})).into_response()
+    } else {
+        err(StatusCode::SERVICE_UNAVAILABLE, "云桌面未就绪，请查看控制台")
+    }
+}
+
 async fn api_not_found() -> Response {
     err(StatusCode::NOT_FOUND, "接口不存在")
 }
@@ -436,16 +444,27 @@ fn wake_account(state: &AppState, schedule: &mut HashMap<String, NextRun>, id: &
     state.wake_scheduler.notify_one();
 }
 
+fn password_recovery_requested(account: &CloudAccount, res: &BridgeResult) -> bool {
+    account.enabled && account.has_password && account.auth_type == "password"
+        && !account.awaiting_login() && !res.ok && res.data["action"] == "auth_required"
+        && res.data["need_sms"] != true && res.data["need_trust"] != true
+        && (res.data["needs_login"] == true || (res.data["password_recovery"] == true
+            && account.machine_id.as_deref().is_some_and(|id| !id.is_empty())))
+}
+
 fn sync_discovery(state: &AppState, account: &CloudAccount, result: &BridgeResult) -> anyhow::Result<CloudAccount> {
     let sel = &result.data["selected"];
     let machine = sel["machine_id"].as_str().filter(|v| !v.is_empty());
     let bound = account.machine_id.as_deref().filter(|v| !v.is_empty());
     let select = result.ok && machine.is_some() && (bound.is_none() || bound == machine);
     let denied = !result.ok && result.data["action"] == "auth_required";
-    if account.awaiting_login() || (!select && !denied) {
+    let renewed = !result.ok && result.data["action"] == "auth_renewed";
+    if account.awaiting_login() || (!select && !denied && !renewed) {
         return Ok(account.clone());
     }
-    let status = if denied { Some("auth_required") }
+    let status = if denied && password_recovery_requested(account, result) { Some("auth_expired") }
+        else if denied { Some("auth_required") }
+        else if renewed { Some("auth_renewed") }
         else if bound.is_none() || matches!(account.status.as_str(), "logged_in" | "machine_missing") { Some("ready") }
         else { None };
     state.db.update_cloud_account(
@@ -468,11 +487,11 @@ async fn finish_login(
     let updated = state.db.update_cloud_account(
         &account.id, None, None, None, None, None, None, None, None, None,
         Some(status), Some((!success).then_some(res.message.as_str())),
-        success.then_some(Some(now.as_str())), Some(Some(now.as_str())), None,
+        (success && action != "recover_login").then_some(Some(now.as_str())), Some(Some(now.as_str())), None,
     ).map_err(|e| e.to_string())?;
     let _ = state.db.add_job_log(&account.tenant_id, &account.id, action, success, &res.message, res.data);
-    // A bound machine is checked by the next scheduled tick. Never request
-    // an SMS or repeatedly submit a stored password from the scheduler.
+    // A bound machine is checked by the next scheduled tick. Interactive
+    // verification is completed by the operator, not the scheduler.
     if success && updated.machine_id.as_deref().unwrap_or("").is_empty() {
         let runtime = state.db.account_runtime_dir(&account.id);
         if let Ok(discovery) = state.bridge.discover(&runtime, &account.id, true).await {
@@ -929,7 +948,7 @@ async fn api_operate(
     match state.bridge.operate(&runtime, &id, &req.operate).await {
         Ok(res) => {
             let _ = state.db.add_job_log(&account.tenant_id, &id, "operate", res.ok, &res.message, res.data.clone());
-            if !res.ok && res.data["action"] == "auth_required" {
+            if !res.ok && matches!(res.data["action"].as_str(), Some("auth_required" | "auth_renewed")) {
                 if let Err(e) = sync_discovery(&state, &account, &res) {
                     return err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string());
                 }
@@ -1069,6 +1088,8 @@ async fn api_set_tenant_status(
     if !matches!(req.status.as_str(), "active" | "disabled") {
         return err(StatusCode::BAD_REQUEST, "status 仅支持 active/disabled");
     }
+    // Serialize tenant changes with the check-and-use of a saved login.
+    let _schedule = state.schedule.lock().await;
     match state.db.set_tenant_status(&id, &req.status) {
         Ok(_) => ok(json!({"id": id, "status": req.status})).into_response(),
         Err(e) => err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
@@ -1118,21 +1139,26 @@ async fn run_keepalive_once(
 ) -> Result<CloudAccount, KeepaliveFailure> {
     ensure_runtime_initialized(state, account).await?;
     let runtime = state.db.account_runtime_dir(&account.id);
-    let mut res = state.bridge.keepalive_tick(&runtime, account).await.map_err(|e| e.to_string())?;
-    // Only a pre-flight missing-login result can be retried. A timed out
-    // operation may already have performed work and must not be replayed.
-    if !res.ok && res.data["needs_login"] == true && account.auth_type == "password" {
-        if let Some(pw) = state.db.get_account_password(&account.id).ok().flatten().filter(|s| !s.is_empty()) {
-            if let Ok(updated) = login_password_flow(state, account, &pw).await {
-                if updated.awaiting_login() {
-                    return Err(KeepaliveFailure {
-                        message: updated.last_error.unwrap_or(updated.status),
-                        paused: true,
-                        retry_after: None,
-                    });
-                }
-                res = state.bridge.keepalive_tick(&runtime, &updated).await.map_err(|e| e.to_string())?;
+    let res = state.bridge.keepalive_tick(&runtime, account).await.map_err(|e| e.to_string())?;
+    // Recovery is a separate operation, never a replay of the interrupted tick.
+    // The worker persists the attempt before the request. A challenge, failure
+    // or lost reply parks the account until an explicit operator sign-in.
+    if password_recovery_requested(account, &res) {
+        if let Some(password) = state.db.recovery_password(&account.id).map_err(|e| e.to_string())? {
+            let _ = state.db.add_job_log(&account.tenant_id, &account.id, "keepalive", false,
+                "登录凭据不可用，尝试一次已配置的密码登录", res.data);
+            let login = state.bridge.recover_login(&runtime, &account.id, &password).await
+                .unwrap_or_else(|_| BridgeResult {
+                    ok: false, data: json!({}), message: "登录结果未确认，请在控制台手动登录".into(),
+                });
+            let updated = finish_login(state, account, "recover_login", login).await?;
+            if updated.awaiting_login() {
+                return Err(KeepaliveFailure {
+                    message: updated.last_error.unwrap_or(updated.status),
+                    paused: true, retry_after: None,
+                });
             }
+            return Ok(updated); // confirm desktop on the next scheduled tick
         }
     }
     let connect_id = res
@@ -1281,7 +1307,11 @@ async fn run_due_accounts(state: &AppState) -> anyhow::Result<Option<Instant>> {
             continue;
         }
         if let Err(e) = run_and_schedule(state, &account, &mut schedule).await {
-            warn!("keepalive failed {}: {}", account.id, e.message);
+            if e.paused {
+                warn!("keepalive paused: cloud login requires operator verification");
+            } else {
+                warn!("keepalive failed {}: {}", account.id, e.message);
+            }
         }
     }
     let schedule = state.schedule.lock().await;
@@ -1441,6 +1471,7 @@ async fn run_server() -> anyhow::Result<()> {
 
     let api = Router::new()
         .route("/health", get(health))
+        .route("/ready", get(readiness))
         .route("/auth/register", post(api_register))
         .route("/auth/login", post(api_login))
         .route("/auth/logout", post(api_logout))
