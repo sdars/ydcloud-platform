@@ -50,7 +50,7 @@ from ydcloudpc.recovery import (
 from ydcloudpc.scheduler import CloudPcRunner
 from ydcloudpc.service import (
     AuthenticationRequired, CloudPcProtocolClient, DesktopUnavailable, ProtocolError,
-    check_desktop_ready, is_ok, require_authorized, response_message, selected_machine,
+    check_desktop_ready, is_ok, require_authorized, response_error_code, response_message, selected_machine,
 )
 
 
@@ -212,29 +212,56 @@ def _password_recovery_due(state: SessionState) -> bool:
     return not previous or time.time() - previous >= PASSWORD_RECOVERY_COOLDOWN
 
 
-def _auth_rejected(client, *, allow_exchange: bool) -> tuple[str, str]:
-    """Never replay the rejected operation. A challenge always wins over expiry."""
+def _credential_ages(state: SessionState) -> dict[str, int]:
+    """Age since receipt is evidence, not an expiry estimate. Omit unknowns."""
+    now = int(time.time())
+    return {key: now - at for key, at in (("token_age_sec", state.token_received_at),
+                                          ("ticket_age_sec", state.ticket_received_at))
+            if type(at) is int and 0 < at <= now}
+
+
+def _auth_rejected(client, cause: AuthenticationRequired) -> tuple[str, str]:
+    """Keep the original denial and the result of any exchange distinct."""
     state = client.state
-    expired = allow_exchange and not state.auth_refresh_pending and not state.auth_required
-    can_exchange = expired and state.access_token and state.access_ticket
+    eligible = cause.allow_exchange and not state.auth_refresh_pending and not state.auth_required
+    may_exchange = (eligible and state.access_token and state.access_ticket
+                    and cause.reason != "ticket_invalid" and not client.ticket_result)
     state.password_recovery_allowed = False
     state.access_token = None
     state.last_login_response = None
-    if can_exchange:
+    if may_exchange:
         try:
             client.require_session()
         except AuthenticationRequired as exc:
-            expired = exc.allow_exchange
+            eligible = exc.allow_exchange
         except (RequestException, TimeoutError, ConnectionError, ProtocolError):
-            return "control_error", "暂时无法换取登录凭据，等待退避重试"
+            # A timeout or a provider outage is not a rejected ticket. Retain
+            # it for the next scheduled attempt, never repeat the failed action.
+            return "control_error", "换票暂未成功，保留登录票据并等待退避重试"
         else:
             state.auth_refresh_pending = True
             return "auth_renewed", "登录凭据已更新，等待下次状态确认"
+    elif state.auth_refresh_pending:
+        client.ticket_result = "unconfirmed_rejected"
+    elif not client.ticket_result:
+        client.ticket_result = "missing_ticket" if eligible and not state.access_ticket else "skipped"
     state.access_ticket = None
     state.auth_refresh_pending = False
     state.auth_required = True
-    state.password_recovery_allowed = bool(expired and _password_recovery_due(state))
-    return "auth_required", "云账号登录已失效或需要验证，无法确认电源状态，请重新登录"
+    state.password_recovery_allowed = bool(eligible and _password_recovery_due(state))
+    if client.ticket_result in {"trust", "sms", "blocked"} or cause.reason in {"trust", "sms", "blocked"}:
+        message = "云端要求人工验证或拒绝访问，请在控制台确认登录"
+    elif client.ticket_result == "unconfirmed_rejected":
+        message = "新凭据在首次确认前被拒绝，已暂停自动登录"
+    elif client.ticket_result == "ticket_invalid" or cause.reason == "ticket_invalid":
+        message = "云端明确返回登录票据失效，需要重新登录"
+    elif client.ticket_result in {"unauthorized", "rejected", "token_invalid", "login_invalid"}:
+        message = "云端拒绝换票，需要重新登录"
+    elif client.ticket_result == "missing_token":
+        message = "换票未返回有效访问凭据，请手动确认登录"
+    else:
+        message = "当前登录凭据不可用，请重新登录"
+    return "auth_required", message
 
 
 def _close_evidence(runtime: str) -> dict[str, Any]:
@@ -255,14 +282,26 @@ def _close_evidence(runtime: str) -> dict[str, Any]:
         return {}
 
 
-def _auth_failure(store, client, args, *, allow_exchange=False) -> None:
+def _ticket_evidence(client) -> dict[str, Any]:
+    if not client.ticket_result:
+        return {}
+    info = {"ticket_result": client.ticket_result}
+    delay = math.ceil(client.state.ticket_retry_at - time.time())
+    if delay > 0:
+        info["retry_after"] = delay
+    return info
+
+
+def _auth_failure(store, client, args, cause: AuthenticationRequired) -> None:
     state = client.state
+    ages = _credential_ages(state)
     if state.auth_required:
         action, message = "auth_required", "请先完成登录或验证"
     else:
-        action, message = _auth_rejected(client, allow_exchange=allow_exchange)
+        action, message = _auth_rejected(client, cause)
     store.save_state(args.account_id, state)
     out(False, {"action": action, "control_ok": False, "connect_id": state.last_connect_id,
+                "auth_reason": cause.reason, **_ticket_evidence(client), **ages,
                 "password_recovery": state.password_recovery_allowed, "power_state": "unknown",
                 **_close_evidence(args.runtime)}, message)
 
@@ -282,12 +321,14 @@ def _post_session_status_with_retry(transport, payload: dict[str, Any], attempts
         require_authorized(response)
         if is_ok(response):
             return response, getattr(rr, "status_code", 200)
-        code = str((response or {}).get("errorCode") if isinstance(response, dict) else "")
+        code = response_error_code(response)
         state = str((response or {}).get("state") if isinstance(response, dict) else "").upper()
-        transient = (
-            int(getattr(rr, "status_code", 0) or 0) >= 500
-            or code in {"500", "502", "503", "504"}
-            or state == "EXCEPTION"
+        # A business EXCEPTION can also represent throttling or a permanent
+        # rejection. Only retry unambiguous transient server errors here.
+        http = int(getattr(rr, "status_code", 0) or 0)
+        transient = http != 429 and code != "429" and (
+            500 <= http < 600 or code in {"500", "502", "503", "504"}
+            or (state == "EXCEPTION" and not code)
         )
         if not transient or index + 1 >= max(1, attempts):
             return response, getattr(rr, "status_code", 0)
@@ -434,8 +475,12 @@ def _complete_login(store, client, args, result, *, automated=False) -> None:
     if result.ok:
         try:
             client.require_session()
-        except (AuthenticationRequired, ProtocolError) as exc:
+        except AuthenticationRequired as exc:
             message = str(exc)
+            if exc.reason in {"trust", "sms"}:
+                message = "换票时云端要求重新验证，请手动登录"
+        except ProtocolError:
+            message = "换票暂不可用，请稍后手动登录"
         except (RequestException, TimeoutError, ConnectionError):
             message = "登录凭据换取暂不可用，请稍后重试"
         else:
@@ -449,10 +494,11 @@ def _complete_login(store, client, args, result, *, automated=False) -> None:
         message = "云端要求可信设备验证，请在控制台完成验证"
     elif result.need_sms:
         message = "云端要求短信验证，请在控制台完成验证"
-    elif not ok and automated:
+    elif not ok and automated and not client.ticket_result:
         message = "自动登录未完成，请在控制台检查账号并手动登录"
     store.save_state(args.account_id, state)
     out(ok, {"need_sms": result.need_sms, "need_trust": result.need_trust,
+             **_ticket_evidence(client),
              "has_token": ok, "has_ticket": bool(ok and state.access_ticket)},
         "登录成功" if ok else message or "未完成登录验证")
 
@@ -518,7 +564,12 @@ def _require_session(store, client, args) -> None:
     if state.auth_required:
         raise AuthenticationRequired()
     if not state.access_token:
-        client.require_session()
+        try:
+            client.require_session()
+        except ProtocolError:
+            # Manual discovery/operations must also observe a ticket retry deadline.
+            store.save_state(args.account_id, state)
+            raise
         state.auth_refresh_pending = True
         store.save_state(args.account_id, state)
 
@@ -529,8 +580,9 @@ def cmd_discover(args: argparse.Namespace) -> None:
         _require_session(store, client, args)
         machines = client.discover_machines()
     except AuthenticationRequired as exc:
-        _auth_failure(store, client, args, allow_exchange=exc.allow_exchange and not state.auth_required)
+        _auth_failure(store, client, args, exc)
         return
+    state.auth_refresh_pending = False  # authenticated discovery completed
     m = selected_machine(machines, account.machine_id)
     if args.save_first and m:
         account.machine_id = str(m["machineId"])
@@ -570,8 +622,10 @@ def cmd_operate(args: argparse.Namespace) -> None:
         resp = client.resource_operate(op)
         require_authorized(resp)
     except AuthenticationRequired as exc:
-        _auth_failure(store, client, args, allow_exchange=exc.allow_exchange and not state.auth_required)
+        _auth_failure(store, client, args, exc)
         return
+    if is_ok(resp):
+        state.auth_refresh_pending = False
     store.save_state(args.account_id, state)
     out(is_ok(resp), {"operate": op}, str(redact(response_message(resp)))[:200])
 
@@ -589,7 +643,7 @@ def cmd_status(args: argparse.Namespace) -> None:
         "state": {
             "has_token": bool(state.access_token and not state.auth_required),
             "auth_required": state.auth_required,
-            "has_ticket": bool(state.access_ticket),
+            "has_ticket": bool(state.access_ticket and not state.auth_required),
             "mobile": state.mobile,
             "server_login_uid": state.server_login_uid,
             "last_connect_id": state.last_connect_id,
@@ -910,7 +964,7 @@ def cmd_keepalive_tick(args: argparse.Namespace) -> None:
             "retry_after": retry_after,
         }, message)
     except AuthenticationRequired as exc:
-        _auth_failure(store, client, args, allow_exchange=exc.allow_exchange)
+        _auth_failure(store, client, args, exc)
     except DesktopUnavailable as exc:
         # No registration or power action. No desktop failure was attempted.
         state.auth_refresh_pending = False
@@ -922,6 +976,7 @@ def cmd_keepalive_tick(args: argparse.Namespace) -> None:
         # A control-plane error does not imply a dead holder or lost registration.
         save_all(store, args.account_id, account, device, state)
         out(False, {"mode": mode, "action": "control_error", "control_ok": False,
+                    **_ticket_evidence(client),
                     "connect_id": state.last_connect_id}, _safe_error(exc))
     except Exception as exc:
         if not state.last_connect_id:
@@ -984,6 +1039,8 @@ def cmd_logout(args: argparse.Namespace) -> None:
         pass
     client.state.access_token = None
     client.state.access_ticket = None
+    client.state.token_received_at = client.state.ticket_received_at = 0
+    client.state.ticket_retry_at = client.state.ticket_fail_streak = 0
     client.state.last_connect_id = None
     client.state.server_login_uid = None
     client.state.code = client.state.refresh_code = None

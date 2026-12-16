@@ -1146,7 +1146,7 @@ async fn run_keepalive_once(
     if password_recovery_requested(account, &res) {
         if let Some(password) = state.db.recovery_password(&account.id).map_err(|e| e.to_string())? {
             let _ = state.db.add_job_log(&account.tenant_id, &account.id, "keepalive", false,
-                "登录凭据不可用，尝试一次已配置的密码登录", res.data);
+                &format!("{}；尝试一次已配置的密码登录", res.message), res.data);
             let login = state.bridge.recover_login(&runtime, &account.id, &password).await
                 .unwrap_or_else(|_| BridgeResult {
                     ok: false, data: json!({}), message: "登录结果未确认，请在控制台手动登录".into(),
@@ -1271,6 +1271,9 @@ async fn run_and_schedule(
     if account.enabled {
         let previous = schedule.get(&account.id).map_or(0, |item| item.failures);
         let (failures, hint) = match &result {
+            // A healthy holder may outlive a control-plane outage. Keep its
+            // registration, but do not reset the backoff on failed reports.
+            Ok(a) if a.status == "control_error" => (previous.saturating_add(1), None),
             Ok(_) => (0, None),
             Err(e) if e.paused => {
                 schedule.remove(&account.id);

@@ -214,6 +214,12 @@ do not mean the desktop is online. No power action or SMS is sent by the schedul
 The frontend maps these to human-readable Chinese status labels without hiding
 the underlying value in a debug details drawer.
 
+When present, `detail.auth_reason` describes the first authentication rejection.
+`detail.ticket_result` describes the separate ticket exchange (or why it was skipped).
+`detail.token_age_sec` and `detail.ticket_age_sec` are optional ages since receipt,
+not TTLs. Use only known diagnostic labels and numeric durations; never render raw
+credential fields or service responses. The current account status remains authoritative.
+
 ## Scheduling semantics
 
 - `interval_seconds` is clamped to a minimum of 5 seconds.

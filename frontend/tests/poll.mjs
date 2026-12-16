@@ -26,6 +26,10 @@ const evidence = fmt.detailRows({ last_close_kind: 'peer_closed', last_close_at:
 assert.equal(evidence[0].value, '对端关闭 TLS 连接')
 assert.equal(evidence[1].value, fmt.formatDate(1797393869000))
 
+const auth = fmt.detailRows({ auth_reason: 'token_invalid', ticket_result: 'unauthorized', ticket_age_sec: 98220 })
+assert.deepEqual(auth.map(item => item.value), ['访问凭据失效', '云端拒绝（401，未说明原因）', '27 小时 17 分钟'])
+assert.deepEqual(fmt.detailRows({ auth_reason: 'private', ticket_result: 'private', token_age_sec: 'private', accessToken: 'private' }), [])
+
 let mount, unmount, callback, delay, release
 let calls = 0
 globalThis.onMounted = fn => { mount = fn }

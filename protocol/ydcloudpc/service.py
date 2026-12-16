@@ -51,27 +51,28 @@ SET_SHUTDOWN_TIME_PATH = "/api/cem/gateway/outer/cem-webapi/user/setShutDownTime
 class AuthenticationRequired(RuntimeError):
     """The provider explicitly rejected the current authentication."""
 
-    def __init__(self, message="请重新登录", *, allow_exchange=False):
+    def __init__(self, message="请重新登录", *, allow_exchange=False, reason="login_required"):
         super().__init__(message)
         self.allow_exchange = allow_exchange
+        self.reason = reason
 
 
-def _auth_decision(response: Any) -> str:
-    """Classify a provider reply, including errors inside a successful HTTP envelope."""
+def auth_reason(response: Any) -> str:
+    """Return only a fixed reason code; never copy provider text into diagnostics."""
     if not isinstance(response, Mapping):
         return ""
     body = response_body(response)
     body = body if isinstance(body, Mapping) else {}
-    codes = {str(obj.get(k, "")).strip() for obj in (response, body) for k in ("errorCode", "code")}
+    codes = {str(obj.get(k) or "").strip() for obj in (response, body) for k in ("errorCode", "code")}
     message = response_message(response)
     if body is not response:
         message += " " + response_message(body)
     message = message.lower().replace(" ", "")
-    issued = is_ok(response) and any(body.get(k) for k in ("accessToken", "token", "accessTicket", "ticket"))
+    issued = bool(_credential(body, "accessToken", "token", "accessTicket", "ticket")) and is_ok(response)
     # An explicit challenge overrides expiry, even in an HTTP 401. A historical
     # before-login flag alone does not revoke a successful issuance.
     if ("30002009" in codes or any(obj.get("needTrust") is True for obj in (response, body))
-            or any(k in message for k in ("可信认证", "可信设备验证"))):
+            or (not issued and any(k in message for k in ("可信认证", "可信设备验证")))):
         return "trust"
     if "403" in codes or any(k in message for k in (
         "异地登录", "其他设备登录", "强制下线", "禁止登录", "禁止访问", "账号锁定", "账号冻结",
@@ -82,32 +83,41 @@ def _auth_decision(response: Any) -> str:
         return "trust"
     if (any(obj.get("needSms") is True for obj in (response, body))
             or (not issued and body.get("code") and body.get("refreshCode"))
-            or any(k in message for k in ("二次验证", "双因子", "短信验证", "验证码登录", "mfa", "two-factor"))):
+            or (not issued and any(k in message for k in ("二次验证", "双因子", "短信验证", "验证码登录", "mfa", "two-factor")))):
         return "sms"
-    if codes - {"", "0", "200", "401", "success", "None"} and "401" in codes:
+    if any(code == "429" or (len(code) == 3 and code.startswith("5")) for code in codes):
+        return ""  # transient failure, not evidence that a credential was revoked
+    if "401" in codes and codes - {"", "0", "200", "401", "success"}:
         return "blocked"
-    if any(k in message for k in ("token失效", "ticket失效", "token已失效", "ticket已失效",
-                                  "token过期", "ticket过期", "token已过期", "ticket已过期",
-                                  "登录已过期", "登录已失效", "登录状态失效", "登录状态已失效",
-                                  "tokenexpired", "ticketexpired")):
-        return "expired"
+    for key in ("ticket", "token"):
+        if any(key + suffix in message for suffix in ("失效", "已失效", "过期", "已过期", "无效", "expired")):
+            return key + "_invalid"
+    if any(k in message for k in ("登录已过期", "登录已失效", "登录状态失效", "登录状态已失效")):
+        return "login_invalid"
     if "401" in codes:
-        # A plain business 401 is the provider’s invalid-ticket reply. Do not
-        # infer expiry from a gateway page or an unrecognized denial reason.
-        return "blocked" if message else "expired"
+        # A bare business 401 is a denial, not proof of a time limit.
+        return "blocked" if message else "unauthorized"
     return ""
 
 
+def _credential(body: Mapping[str, Any], *keys: str) -> str | None:
+    for key in keys:
+        value = body.get(key)
+        if isinstance(value, str) and value.strip():
+            return value.strip()
+    return None
+
+
 def auth_denied(response: Any) -> bool:
-    return bool(_auth_decision(response))
+    return bool(auth_reason(response))
 
 
 def require_authorized(response: Any) -> None:
-    decision = _auth_decision(response)
-    if decision == "expired":
-        raise AuthenticationRequired("云账号登录已失效，请重新登录", allow_exchange=True)
+    decision = auth_reason(response)
+    if decision in {"token_invalid", "ticket_invalid", "login_invalid", "unauthorized"}:
+        raise AuthenticationRequired("云端拒绝当前登录凭据", allow_exchange=True, reason=decision)
     if decision:
-        raise AuthenticationRequired("云端要求人工验证或拒绝访问，请检查账号权限")
+        raise AuthenticationRequired("云端要求人工验证或拒绝访问，请检查账号权限", reason=decision)
 
 
 class DesktopUnavailable(RuntimeError):
@@ -163,6 +173,8 @@ class CloudPcProtocolClient:
         self.account = account
         self.device = device
         self.state = state
+        # Request-scoped: a fresh client is built for every bridge operation.
+        self.ticket_result = ""
 
     def _login_response(self, resp: Any, *, verification: bool = False) -> LoginResult:
         # Evaluate this attempt in isolation. A previous token cannot prove
@@ -170,7 +182,7 @@ class CloudPcProtocolClient:
         body = response_body(resp)
         body = body if isinstance(body, Mapping) else {}
         message = response_message(resp)
-        decision = _auth_decision(resp)
+        decision = auth_reason(resp)
         # Password authentication may still require trust before a ticket can be used.
         trust = decision == "trust" or (
             not decision and not verification and body.get("isCurrentDeviceTrustBeforeLogin") is False
@@ -179,13 +191,14 @@ class CloudPcProtocolClient:
         sms = decision == "sms"
         accepted = is_ok(resp) and not (trust or decision)
         self.state.access_token = self.state.access_ticket = None
+        self.state.token_received_at = self.state.ticket_received_at = 0
+        self._reset_ticket_retry()
         self.state.last_login_response = None
         if trust or sms or accepted:
             self.state.code = self.state.refresh_code = None
-            self._update_state_from_response(resp)
-        if trust or sms:
-            self.state.access_token = self.state.access_ticket = None
-            self.state.last_login_response = None
+            self._update_state_from_response(resp, login=True)
+        if accepted:
+            self._accept_credentials(body)
         success = accepted and bool(self.state.access_token or self.state.access_ticket)
         return LoginResult(ok=success, state=self.state, raw=resp, need_sms=trust or sms,
                            need_trust=trust, message=message)
@@ -233,32 +246,95 @@ class CloudPcProtocolClient:
         resp = self.transport.post(TRUST_DEVICE_PATH, payload).response
         return self._login_response(resp, verification=True)
 
+    def _accept_credentials(self, body: Mapping[str, Any]) -> None:
+        """Only login and ticket issuance can change the account credentials."""
+        now = int(time.time())
+        token = _credential(body, "accessToken", "token")
+        ticket = _credential(body, "accessTicket", "ticket")
+        if token:
+            self.state.access_token = token
+            self.state.token_received_at = now
+        # A token-only reply does not extend the lifetime of the login ticket.
+        if ticket and ticket != self.state.access_ticket:
+            self.state.access_ticket = ticket
+            self.state.ticket_received_at = now
+
+    def _reset_ticket_retry(self) -> None:
+        self.state.ticket_retry_at = 0.0
+        self.state.ticket_fail_streak = 0
+
+    def _defer_ticket(self, response=None) -> None:
+        """Persist a deadline, never sleep inside the shared interpreter."""
+        self.state.ticket_fail_streak = min(6, self.state.ticket_fail_streak + 1)
+        delay = min(600, 30 << (self.state.ticket_fail_streak - 1))
+        now = time.time()
+        headers = getattr(response, "headers", None)
+        hint = ""
+        if isinstance(headers, Mapping):
+            hint = next((str(v).strip() for k, v in headers.items() if k.lower() == "retry-after"), "")
+        if hint.isdecimal() and len(hint) <= 9:
+            delay = max(delay, int(hint))
+        elif hint:
+            from email.utils import parsedate_to_datetime
+            try:
+                delay = max(delay, parsedate_to_datetime(hint).timestamp() - now)
+            except (ValueError, TypeError, OverflowError, OSError):
+                pass
+        self.state.ticket_retry_at = now + max(delay, self.account.interval_seconds)
+
     def verify_access_ticket(self) -> Any:
-        payload = {"accessTicket": self.state.access_ticket or ""}
-        resp = self.transport.post(VERIFY_ACCESS_TICKET_PATH, payload).response
-        if auth_denied(resp):
+        if not self.state.access_ticket:
+            self.ticket_result = "missing_ticket"
+            raise AuthenticationRequired("没有可用的登录票据", reason=self.ticket_result)
+        if self.state.ticket_retry_at > time.time():
+            self.ticket_result = "backoff"
+            raise ProtocolError("登录换票正在退避，等待后续调度")
+        self.ticket_result = "unconfirmed"
+        try:
+            reply = self.transport.post(VERIFY_ACCESS_TICKET_PATH, {"accessTicket": self.state.access_ticket})
+        except (OSError, ValueError, ProtocolError) as exc:
+            self._defer_ticket()
+            raise ProtocolError("换票响应未确认，等待退避重试") from exc
+        resp = reply.response
+        reason = auth_reason(resp)
+        if reason:
+            self._reset_ticket_retry()
+            self.ticket_result = reason
             self.state.access_token = self.state.access_ticket = None
             self.state.last_login_response = None
         elif is_ok(resp):
-            self.state.access_token = None
-            self._update_state_from_response(resp)
+            self._reset_ticket_retry()
+            body = response_body(resp)
+            if not isinstance(body, Mapping) or not _credential(body, "accessToken", "token"):
+                self.state.access_ticket = None
+                self.ticket_result = "missing_token"
+                raise AuthenticationRequired("换票响应缺少有效访问凭据，请手动确认登录", reason=self.ticket_result)
+            self._accept_credentials(body)
+            self._update_state_from_response(resp, login=True)
+            self.ticket_result = "renewed"
+        else:
+            code = response_error_code(resp)
+            if code == "429":
+                self.ticket_result = "rate_limited"
+            elif not code or (len(code) == 3 and code.startswith("5")) or code == "408":
+                self.ticket_result = "provider_error"
+            else:
+                self.ticket_result = "rejected"
+                self.state.access_ticket = None
+                self._reset_ticket_retry()
+            if self.ticket_result in {"rate_limited", "provider_error"}:
+                self._defer_ticket(reply)
         return resp
 
     def require_session(self) -> None:
         if self.state.access_token:
             return
-        if not self.state.access_ticket:
-            raise AuthenticationRequired("请先完成云账号登录")
         resp = self.verify_access_ticket()
         require_authorized(resp)
+        if self.ticket_result == "rejected":
+            raise AuthenticationRequired("换票被拒绝，请手动确认登录", reason=self.ticket_result)
         if not is_ok(resp):
-            code = str(resp.get("errorCode") or resp.get("code") or "") if isinstance(resp, Mapping) else ""
-            if code and not code.startswith("5") and code != "429":
-                self.state.access_ticket = None
-                raise AuthenticationRequired("凭据无效，请重新登录")
-            raise ProtocolError("登录凭据换取失败")
-        if not self.state.access_token:
-            raise AuthenticationRequired("未获取有效登录凭据，请重新登录")
+            raise ProtocolError("登录票据换取暂不可用")
 
     def record_device_info(self) -> Any:
         payload = record_device_info_payload(self.state, self.device)
@@ -410,16 +486,18 @@ class CloudPcProtocolClient:
             out.append(item)
         return out
 
-    def _update_state_from_response(self, resp: Any) -> None:
+    def _update_state_from_response(self, resp: Any, *, login: bool = False) -> None:
         body = response_body(resp)
         if not isinstance(body, dict):
             return
-        self.state.last_login_response = resp if any(k in body for k in ("accessToken", "accessTicket", "mobile", "code", "refreshCode")) else self.state.last_login_response
+        # A resource or profile response can contain unrelated fields named
+        # token, ticket or code. They must never overwrite login material.
+        if login:
+            self.state.last_login_response = None  # do not persist an extra copy of the response
+            if body.get("code") and body.get("refreshCode"):
+                self.state.code = str(body["code"])
+                self.state.refresh_code = str(body["refreshCode"])
         for attr, keys in {
-            "access_token": ("accessToken", "token"),
-            "access_ticket": ("accessTicket", "ticket"),
-            "code": ("code",),
-            "refresh_code": ("refreshCode",),
             "mobile": ("mobile", "phone"),
             "server_login_uid": ("loginUid",),
         }.items():
@@ -475,18 +553,39 @@ def find_nested_value(obj: Any, key: str) -> Any:
     return None
 
 
-def is_ok(resp: Any) -> bool:
+_OK_CODES = {"0", "200", "success"}
+
+
+def response_error_code(resp: Any) -> str:
+    """Outer success must not hide an explicit error in a CEM envelope."""
     if not isinstance(resp, Mapping):
-        return False
-    error_code = str(resp.get("errorCode", "")).lower()
-    code = str(resp.get("code", "")).lower()
-    # CEM often keeps state=OK for business errors; an explicit non-success errorCode wins.
-    if error_code and error_code not in {"0", "200", "success"}:
-        return False
-    if code and code not in {"0", "200", "success"}:
+        return ""
+    for key in ("errorCode", "code"):
+        code = str(resp.get(key, "")).strip().lower()
+        if code and code not in _OK_CODES:
+            return code
+    body = response_body(resp)
+    if body is not resp and isinstance(body, Mapping):
+        code = str(body.get("errorCode") or "").strip().lower()
+        if code and code not in _OK_CODES:
+            return code
+        # A nested code can also be a login challenge. Never treat it as
+        # an arbitrary error string or print it.
+        code = str(body.get("code") or "").strip()
+        if code in {"401", "403", "408", "429", "500", "502", "503", "504", "30002009"}:
+            return code
+    return ""
+
+
+def is_ok(resp: Any) -> bool:
+    if not isinstance(resp, Mapping) or response_error_code(resp):
         return False
     state = str(resp.get("state", "")).lower()
-    return state in {"ok", "success", "true", "200"} or error_code in {"0", "200", "success"} or code in {"0", "200", "success"}
+    if state in {"error", "exception", "failed", "false"}:
+        return False
+    return state in {"ok", "success", "true", "200"} or any(
+        str(resp.get(key, "")).lower() in _OK_CODES for key in ("errorCode", "code")
+    )
 
 
 def response_message(resp: Any) -> str:

@@ -99,6 +99,12 @@ class SessionState:
     client_connect_id: str | None = None
     last_connect_id: str | None = None
     last_login_response: dict[str, Any] | None = None
+    # Local receipt times, not server expiry times. Zero denotes a legacy/unknown age.
+    token_received_at: int = 0
+    ticket_received_at: int = 0
+    # A transient exchange failure must survive worker and container restarts.
+    ticket_retry_at: float = 0.0
+    ticket_fail_streak: int = 0
     # Durable desktop data-plane recovery state.  These fields deliberately
     # live beside the protocol session state so a process restart cannot reset
     # a failure streak and immediately hammer the CAG with another handshake.

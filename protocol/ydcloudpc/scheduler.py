@@ -17,7 +17,7 @@ from .builders import (
 )
 from .models import AccountConfig, DeviceProfile, SessionState
 from .redaction import redact
-from .service import AuthenticationRequired, is_ok, require_authorized
+from .service import AuthenticationRequired, ProtocolError, is_ok, require_authorized
 
 
 class Transport(Protocol):
@@ -35,6 +35,12 @@ class RunnerProtocolError(RuntimeError):
     def __init__(self, message: str, response: Any | None = None):
         super().__init__(message)
         self.response = response
+
+
+def _check_report(response: Any) -> None:
+    require_authorized(response)
+    if not is_ok(response):
+        raise ProtocolError("云端未确认会话上报")
 
 
 class CloudPcRunner:
@@ -76,7 +82,7 @@ class CloudPcRunner:
                     state=self.state,
                 ),
             )
-            require_authorized(reported.response)
+            _check_report(reported.response)
         self.last_preconnect = self.pre_connect() if self.pre_connect else None
         if isinstance(self.last_preconnect, dict):
             result = self.last_preconnect.get("desktopSession") or {}
@@ -113,13 +119,16 @@ class CloudPcRunner:
             login_uid=self.state.server_login_uid,
             state=self.state,
         )
-        require_authorized(self.transport.post(UPDATE_SESSION_STATUS_PATH, req).response)
+        _check_report(self.transport.post(UPDATE_SESSION_STATUS_PATH, req).response)
         self.state.last_connect_id = None
+        self.state.client_connect_id = None
 
     def periodic(self, loops: int = 1) -> None:
         i = 0
         while loops == 0 or i < loops:
             try:
+                if self.state.last_connect_id:
+                    self.disconnect_once()  # a previous release was not acknowledged
                 self.connect_once()
                 self.disconnect_once()
             finally:
@@ -140,7 +149,7 @@ class CloudPcRunner:
                         login_uid=self.state.server_login_uid,
                         state=self.state,
                     )
-                    require_authorized(self.transport.post(UPDATE_SESSION_STATUS_PATH, req).response)
+                    _check_report(self.transport.post(UPDATE_SESSION_STATUS_PATH, req).response)
                 else:
                     result = self.connect_once()
                     if result.connected:
@@ -150,14 +159,14 @@ class CloudPcRunner:
                             login_uid=self.state.server_login_uid,
                             state=self.state,
                         )
-                        require_authorized(self.transport.post(UPDATE_SESSION_STATUS_PATH, req).response)
+                        _check_report(self.transport.post(UPDATE_SESSION_STATUS_PATH, req).response)
             except AuthenticationRequired:
                 # End the CLI loop until the user completes a fresh login.
                 raise
             except Exception as exc:
                 # Network errors on an established status report do not
                 # invalidate the registration. Keep pacing both failure paths.
-                if not (self.state.last_connect_id and isinstance(exc, OSError)):
+                if not (self.state.last_connect_id and isinstance(exc, (OSError, ProtocolError))):
                     self.state.last_connect_id = None
                     self.state.client_connect_id = None
                 failures = min(8, failures + 1)

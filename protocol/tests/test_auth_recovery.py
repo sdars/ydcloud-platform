@@ -60,6 +60,149 @@ class AuthBoundaries(unittest.TestCase):
     def paths(self):
         return [call.args[0] for call in self.transport.post.call_args_list]
 
+    def test_each_auth_denial_is_identified_without_inventing_an_expiry(self):
+        self.state.token_received_at = 101
+        self.state.ticket_received_at = 1
+        self.transport.post.side_effect = [reply({**DENIED, "message": "token失效 private"}),
+                                           reply({**DENIED, "message": "ticket失效 private"})]
+        with patch.object(bridge.time, "time", return_value=100001):
+            result = self.run_cmd()
+        data = result["data"]
+        self.assertEqual((data["auth_reason"], data["ticket_result"]), ("token_invalid", "ticket_invalid"))
+        self.assertEqual((data["token_age_sec"], data["ticket_age_sec"]), (99900, 100000))
+        self.assertNotIn("private", str(result))
+        self.assertEqual(self.paths, [service.GET_DEVICE_INFO_PATH, service.VERIFY_ACCESS_TICKET_PATH])
+        self.assertEqual(service.auth_reason(DENIED), "unauthorized")
+        self.assertEqual(bridge._credential_ages(SessionState()), {})
+
+    def test_explicitly_invalid_ticket_is_not_submitted_for_exchange(self):
+        self.transport.post.return_value = reply({**DENIED, "message": "ticket失效"})
+        result = self.run_cmd()
+        self.assertEqual(result["data"]["auth_reason"], "ticket_invalid")
+        self.assertEqual(result["data"]["ticket_result"], "skipped")
+        self.assertEqual(self.paths, [service.GET_DEVICE_INFO_PATH])
+        self.assertFalse(self.state.access_token or self.state.access_ticket)
+
+    def test_transient_exchange_outage_retains_ticket_and_recovers_on_next_tick(self):
+        self.state.last_connect_id = "active"
+        self.transport.post.side_effect = [reply(DENIED), reply({"errorCode": 429, "state": "EXCEPTION"}),
+            reply({**OK, "body": {"accessToken": "fresh"}}), reply(OK)]
+        first = self.run_cmd(desktop=LIVE)["data"]
+        self.assertEqual(first["action"], "control_error")
+        self.assertEqual(first["ticket_result"], "rate_limited")
+        self.assertFalse(first["password_recovery"])
+        self.assertEqual(self.store.load_state("fixture").access_ticket, "ticket")
+        self.assertFalse(self.state.auth_required)
+        self.assertEqual(self.paths, [builders.UPDATE_SESSION_STATUS_PATH, service.VERIFY_ACCESS_TICKET_PATH])
+        self.assertIn(first["retry_after"], (29, 30))
+        self.assertEqual(self.run_cmd(desktop=LIVE)["data"]["ticket_result"], "backoff")
+        self.assertEqual(self.transport.post.call_count, 2)
+        with patch.object(bridge.time, "time", return_value=self.state.ticket_retry_at + 1):
+            self.assertTrue(self.run_cmd(desktop=LIVE)["ok"])
+        self.assertEqual(self.state.ticket_fail_streak, 0)
+        self.assertEqual(self.state.access_token, "fresh")
+        self.assertEqual(self.state.last_connect_id, "active")
+        self.assertEqual(self.paths[2:], [service.VERIFY_ACCESS_TICKET_PATH, builders.UPDATE_SESSION_STATUS_PATH])
+
+    def test_ticket_retry_after_survives_restart_manual_wakes_and_transport_timeouts(self):
+        throttled = reply({"errorCode": 429})
+        throttled.headers = {"Retry-After": "180"}
+        self.transport.post.side_effect = [reply(DENIED), throttled, ReadTimeout("private"),
+                                           reply({"errorCode": 503}), reply(DENIED)]
+        with patch.object(bridge.time, "time", return_value=1000):
+            self.assertEqual(self.run_cmd()["data"]["retry_after"], 180)
+        self.state = self.store.load_state("fixture")
+        self.client = service.CloudPcProtocolClient(self.transport, self.account, self.device, self.state)
+        self.ctx = (self.store, self.client, self.account, self.device, self.state, self.transport)
+        with patch.object(bridge.time, "time", return_value=1170):
+            self.assertEqual(self.run_cmd()["data"]["retry_after"], 10)
+            with self.assertRaises(service.ProtocolError):
+                self.run_cmd(bridge.cmd_discover)
+        self.assertEqual(self.transport.post.call_count, 2)
+        for now, reason, delay in [(1180, "unconfirmed", 60), (1240, "provider_error", 120)]:
+            with patch.object(bridge.time, "time", return_value=now):
+                result = self.run_cmd()
+            self.assertEqual(result["data"]["ticket_result"], reason)
+            self.assertEqual(result["data"]["retry_after"], delay)
+            self.assertNotIn("private", str(result))
+            self.assertFalse(self.state.password_recovery_allowed)
+            self.assertFalse(self.state.auth_required)
+        with patch.object(bridge.time, "time", return_value=1360):
+            self.assertEqual(self.run_cmd()["data"]["action"], "auth_required")
+        self.assertEqual(self.state.ticket_retry_at, 0)
+        self.assertEqual(self.paths, [service.GET_DEVICE_INFO_PATH] + [service.VERIFY_ACCESS_TICKET_PATH] * 4)
+
+    def test_ack_throttling_does_not_retry_in_worker_or_release_live_registration(self):
+        self.state.last_connect_id = "active"
+        self.transport.post.return_value = reply({"state": "EXCEPTION", "code": 429})
+        with patch.object(bridge.time, "sleep") as wait:
+            result = self.run_cmd(desktop=LIVE)
+        wait.assert_not_called()
+        self.assertTrue(result["ok"])
+        self.assertFalse(result["data"]["control_ok"])
+        self.assertEqual(self.paths, [builders.UPDATE_SESSION_STATUS_PATH])
+        self.assertEqual((self.state.last_connect_id, self.state.access_token), ("active", "old"))
+
+    def test_exchange_needs_a_real_credential_and_does_not_claim_renewal_on_empty_success(self):
+        self.transport.post.side_effect = [reply(DENIED), reply({**OK, "body": {"accessToken": {"nested": "private"}}})]
+        result = self.run_cmd()
+        self.assertEqual(result["data"]["action"], "auth_required")
+        self.assertEqual(result["data"]["ticket_result"], "missing_token")
+        self.assertFalse(result["data"]["password_recovery"])
+        self.assertNotIn("private", str(result))
+        self.assertFalse(self.state.access_token)
+
+    def test_only_issuance_can_rotate_credentials_and_a_new_token_does_not_reset_ticket_age(self):
+        self.state.ticket_received_at = 10
+        self.transport.post.side_effect = [
+            reply({**OK, "body": {"accessToken": "first"}}),
+            reply({**OK, "body": {"token": "other", "ticket": "unrelated", "code": 200}}),
+            reply({**OK, "body": {"accessToken": "second", "accessTicket": "rotated"}}),
+        ]
+        self.client.verify_access_ticket()
+        self.client.login_user_info()
+        self.assertEqual((self.state.access_token, self.state.access_ticket), ("first", "ticket"))
+        self.assertEqual(self.state.ticket_received_at, 10)
+        self.assertGreater(self.state.token_received_at, 10)
+        self.client.verify_access_ticket()
+        self.assertEqual((self.state.access_token, self.state.access_ticket), ("second", "rotated"))
+        self.assertGreater(self.state.ticket_received_at, 10)
+        self.assertIsNone(self.state.last_login_response)
+
+    def test_successful_discovery_confirms_fresh_login_before_desktop_is_connected(self):
+        self.state.auth_refresh_pending = True
+        self.transport.post.return_value = reply({**OK, "body": {"machineId": "bound"}})
+        self.assertTrue(self.run_cmd(bridge.cmd_discover)["ok"])
+        self.assertFalse(self.store.load_state("fixture").auth_refresh_pending)
+        self.transport.post.side_effect = [reply(DENIED), reply({**OK, "body": {"accessToken": "fresh"}})]
+        self.assertEqual(self.run_cmd()["data"]["action"], "auth_renewed")
+        self.assertEqual(self.paths.count(service.VERIFY_ACCESS_TICKET_PATH), 1)
+
+    def test_nested_throttle_beats_success_envelope_and_new_credential_fields(self):
+        throttled = reply({**OK, "body": {"errorCode": 429, "accessToken": "unexpected"}})
+        throttled.headers = {"retry-after": "180"}
+        self.transport.post.side_effect = [reply(DENIED), throttled]
+        data = self.run_cmd()["data"]
+        self.assertEqual(data["action"], "control_error")
+        self.assertEqual(data["ticket_result"], "rate_limited")
+        self.assertIn(data["retry_after"], (179, 180))
+        self.assertEqual(self.state.access_ticket, "ticket")
+        self.assertIsNone(self.state.access_token)
+
+    def test_http_outage_cannot_issue_or_invalidate_credentials(self):
+        env = bridge.CemEnvironment.from_json({"access_key": "fixture", "signature_secret": "fixture"})
+        http = CemHttpTransport(env, retries=0)
+        self.addCleanup(http.session.close)
+        for status in (408, 429, 500, 502, 503):
+            for body in ({**OK, "body": {"accessToken": "unexpected"}}, {**DENIED, "message": "ticket失效"}):
+                error = Mock(status_code=status, headers={})
+                error.json.return_value = body
+                with patch.object(http.session, "post", return_value=error):
+                    response = http.post(service.VERIFY_ACCESS_TICKET_PATH, {}, encrypt=False).response
+                self.assertFalse(service.is_ok(response))
+                self.assertFalse(service.auth_denied(response))
+                self.assertEqual(response["errorCode"], status)
+
     def test_device_info_and_ticket_denied_pause_without_registration_or_password_login(self):
         self.transport.post.side_effect = [reply(DENIED), reply(DENIED)]
         for _ in range(3):

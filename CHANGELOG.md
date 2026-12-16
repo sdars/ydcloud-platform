@@ -1,5 +1,11 @@
 # Changelog
 
+## v1.0.5 — 2026-12-16
+
+- Separate provider rejection, invalid token, invalid ticket, verification challenge and temporary exchange errors in account diagnostics. Do not infer a ticket lifetime from a successful heartbeat.
+- Persist ticket backoff across restarts and honor Retry-After. Retain the desktop registration on failed reports. A successful outer envelope cannot override an explicit nested error.
+- Limit credential changes to successful login and ticket issuance. Record disconnect vs logout acknowledgements without recording raw authentication data or routine successful heartbeats.
+
 ## v1.0.4 — 2026-12-16
 
 - Separate transport disconnects from account logout and cloud power state. Check the bound desktop before retiring a stale registration, and retain the registration on unconfirmed release.

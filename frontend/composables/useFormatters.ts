@@ -104,6 +104,16 @@ const CHANNEL_LABELS: Record<number, string> = {
   6: '音频录制', 7: '隧道', 8: '智能卡', 9: 'USB', 10: '端口'
 }
 
+const AUTH_DIAGNOSTICS = new Map<string, string>([
+  ['token_invalid', '访问凭据失效'], ['ticket_invalid', '登录票据失效'], ['login_invalid', '登录状态失效'],
+  ['unauthorized', '云端拒绝（401，未说明原因）'], ['blocked', '访问被拒绝，需人工确认'],
+  ['trust', '需要可信设备验证'], ['sms', '需要短信验证'], ['login_required', '需要登录'],
+  ['missing_ticket', '无可用票据'], ['missing_token', '未签发有效访问凭据'],
+  ['unconfirmed', '请求结果未确认'], ['unconfirmed_rejected', '新凭据未通过首次确认'],
+  ['renewed', '已换取新凭据'], ['rejected', '换票被拒绝'], ['skipped', '未尝试'],
+  ['rate_limited', '云端限流'], ['provider_error', '云端暂不可用'], ['backoff', '等待重试时间']
+])
+
 const DETAIL_LABELS: Record<string, string> = {
   last_close_kind: '最近断开原因', last_close_at: '最近断开时间', last_close_heartbeats: '断开前心跳数',
   need_sms: '需要短信验证', need_trust: '需要可信设备验证', has_token: '访问凭据',
@@ -291,6 +301,19 @@ export function useFormatters() {
     function walk(value: unknown, prefix = '', depth = 0) {
       if (rows.length >= 28 || depth > 2 || !value || typeof value !== 'object') return
       for (const [key, item] of Object.entries(value as Record<string, unknown>)) {
+        // Never exempt arbitrary token/ticket strings from redaction.
+        if (!depth && (key === 'auth_reason' || key === 'ticket_result')) {
+          const text = typeof item === 'string' && AUTH_DIAGNOSTICS.get(item)
+          if (text) rows.push({ label: key === 'auth_reason' ? '首次拒绝原因' : '换票结果', value: text })
+          continue
+        }
+        if (!depth && (key === 'token_age_sec' || key === 'ticket_age_sec')) {
+          if (typeof item === 'number' && Number.isSafeInteger(item) && item >= 0 && item < 315360000) {
+            rows.push({ label: key === 'token_age_sec' ? '距收到访问凭据' : '距收到登录票据',
+              value: `${Math.floor(item / 3600)} 小时 ${Math.floor(item % 3600 / 60)} 分钟` })
+          }
+          continue
+        }
         if (sensitive.test(key) || key === 'trace' || key === 'raw') continue
         const mapped = DETAIL_LABELS[key]
         if (!mapped) continue

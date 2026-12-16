@@ -18,7 +18,8 @@ from .offline_transport import DryRunTransport
 from .real_transport import CemHttpTransport
 from .redaction import redact
 from .scheduler import CloudPcRunner
-from .service import CloudPcProtocolClient, check_desktop_ready, is_ok, require_authorized, selected_machine
+from .service import (AuthenticationRequired, CloudPcProtocolClient, ProtocolError, check_desktop_ready,
+                      is_ok, require_authorized, selected_machine)
 from .coverage import audit as protocol_audit
 from .desktop_session import (
     DesktopSession,
@@ -67,6 +68,15 @@ def make_real_client(args, cfg, dev, state) -> CloudPcProtocolClient:
     )
     return CloudPcProtocolClient(tr, cfg, dev, state)
 
+
+def _require_saved_session(client: CloudPcProtocolClient, store: ConfigStore, account_id: str) -> None:
+    if client.state.access_token:
+        return
+    try:
+        client.require_session()
+    finally:
+        # Persist rotation or denial before the next network or desktop step.
+        store.save_state(account_id, client.state)
 
 
 def fetch_csap_for_account(client: CloudPcProtocolClient, cfg: AccountConfig, args):
@@ -470,11 +480,11 @@ def main() -> None:
             retries=0,
         )
         client = CloudPcProtocolClient(tr, cfg, probe_dev, state)
-        ticket_resp = client.verify_access_ticket()
-        store.save_state(args.account_id, state)
-        ticket_ok = isinstance(ticket_resp, dict) and str(ticket_resp.get("errorCode", "")) == "200"
-        if not ticket_ok:
-            print_json({"ok": False, "profile": profile.summary(), "stage": "verify-ticket", "ticket": ticket_resp})
+        try:
+            _require_saved_session(client, store, args.account_id)
+        except (AuthenticationRequired, ProtocolError, OSError):
+            print_json({"ok": False, "profile": profile.summary(), "stage": "login",
+                        "result": client.ticket_result or "unconfirmed"})
             return
         try:
             csap = fetch_csap_for_account(client, cfg, args)
@@ -612,9 +622,13 @@ def main() -> None:
         print_json({"ok": result.ok, "message": result.message, "state": state.to_json()})
     elif args.cmd == "verify-ticket":
         client = make_real_client(args, cfg, dev, state)
-        resp = client.verify_access_ticket()
-        store.save_state(args.account_id, state)
-        print_json({"response": resp, "state": state.to_json()})
+        try:
+            client.verify_access_ticket()
+        except (AuthenticationRequired, ProtocolError, OSError):
+            pass  # emit only the bounded result below
+        finally:
+            store.save_state(args.account_id, state)
+        print_json({"ok": client.ticket_result == "renewed", "result": client.ticket_result})
     elif args.cmd == "record-device-info":
         client = make_real_client(args, cfg, dev, state)
         resp = client.record_device_info()
@@ -681,7 +695,7 @@ def main() -> None:
 
     elif args.cmd == "csap-connect-str":
         client = make_real_client(args, cfg, dev, state)
-        client.require_session()
+        _require_saved_session(client, store, args.account_id)
         result = fetch_csap_for_account(client, cfg, args)
         store.save_state(args.account_id, state)
         print_json({"ok": True, "summary": result.summary()})
@@ -690,7 +704,7 @@ def main() -> None:
         tr = CemHttpTransport(env, log_dir=args.log_dir, timeout=args.timeout, retries=args.retries)
         client = CloudPcProtocolClient(tr, cfg, dev, state)
 
-        client.require_session()
+        _require_saved_session(client, store, args.account_id)
 
         def pre_connect():
             return fetch_csap_for_account(client, cfg, args).summary()
@@ -709,7 +723,7 @@ def main() -> None:
         tr = CemHttpTransport(env, log_dir=args.log_dir, timeout=args.timeout, retries=args.retries)
         client = CloudPcProtocolClient(tr, cfg, dev, state)
 
-        client.require_session()
+        _require_saved_session(client, store, args.account_id)
         status_resp = None
         deadline = time.time() + max(0, args.max_wait)
         polls = 0

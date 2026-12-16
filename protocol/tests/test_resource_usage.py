@@ -23,6 +23,7 @@ from ydcloudpc.desktop_session import DesktopSession
 from ydcloudpc.models import AccountConfig, DeviceProfile, SessionState
 from ydcloudpc.real_transport import CemHttpTransport, RealResponse
 from ydcloudpc.scheduler import CloudPcRunner
+from ydcloudpc.service import VERIFY_ACCESS_TICKET_PATH
 
 
 class WorkerTests(unittest.TestCase):
@@ -213,6 +214,21 @@ class WorkerTests(unittest.TestCase):
         response.response = {"errorCode": "500"}
         transport._write_log(response)
         self.assertEqual(len(list(logs.iterdir())), 1)
+
+    def test_rare_disconnect_logout_and_ticket_refusal_keep_only_safe_evidence(self):
+        logs = self.root / "logs"
+        tr = CemHttpTransport(bridge.load_env(self.secrets), log_dir=logs)
+        self.addCleanup(tr.session.close)
+        for login in ("1", "0"):
+            req = {"loginStatus": login, "connectList": [bridge.connect_item("private", False)]}
+            tr._write_log(RealResponse(bridge.UPDATE_SESSION_STATUS_PATH, "", 200, req,
+                                        {"code": 200, "message": "private"}, {}))
+        tr._write_log(RealResponse(VERIFY_ACCESS_TICKET_PATH, "", 200, {"accessTicket": "private"},
+                                    {"errorCode": 401, "message": "ticket失效 private"}, {}))
+        rows = [json.loads(p.read_text()) for p in logs.glob("*.json")]
+        self.assertEqual({r.get("event") for r in rows}, {"disconnect", "logout", None})
+        self.assertIn("ticket_invalid", {r.get("authReason") for r in rows})
+        self.assertNotIn("private", str(rows))
 
     def test_unchanged_config_retains_private_permissions(self):
         path = self.store.accounts_dir / "sample.json"

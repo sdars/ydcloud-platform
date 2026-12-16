@@ -16,7 +16,8 @@ from .crypto import build_encrypted_post_body, build_signed_path, decode_encrypt
 from .env_config import CemEnvironment
 from .redaction import redact
 from .service import (CHECK_USER_PASSWORD_PATH, CHECK_VERIFICATION_CODE_PATH, RESOURCE_OPERATE_PATH,
-                      SET_SHUTDOWN_TIME_PATH, TRANSFER_RESOURCE_PATH, VERIFY_ACCESS_TICKET_PATH, auth_denied, is_ok)
+                      SET_SHUTDOWN_TIME_PATH, TRANSFER_RESOURCE_PATH, VERIFY_ACCESS_TICKET_PATH, auth_reason, is_ok,
+                      response_error_code)
 
 
 _AUTH_PATHS = {LOGIN_VERIFY_PATH, SEND_VERIFY_SMS_PATH, TRUST_DEVICE_PATH, VERIFY_SMS_PATH,
@@ -106,7 +107,11 @@ class CemHttpTransport:
             parsed = resp.json()
         except Exception:
             parsed = {"rawText": resp.text}
-        if decrypt and isinstance(parsed, dict) and "params" in parsed:
+        # HTTP failure cannot be turned into either a successful issuance or
+        # a credential rejection by a generic gateway body.
+        if resp.status_code >= 400 and resp.status_code not in (401, 403):
+            parsed = {"errorCode": resp.status_code, "errorMessage": "云端请求未成功"}
+        elif decrypt and isinstance(parsed, dict) and "params" in parsed:
             try:
                 parsed = decode_encrypted_response(parsed, self.env.key_pair())
             except Exception:
@@ -118,7 +123,7 @@ class CemHttpTransport:
             # Retain provider challenge fields for interactive verification.
             if not isinstance(parsed, dict) or "rawText" in parsed:
                 parsed = {"errorCode": resp.status_code, "errorMessage": "访问被拒绝，请手动确认登录"}
-            elif resp.status_code == 403 or not auth_denied(parsed) or is_ok(parsed):
+            elif resp.status_code == 403 or auth_reason(parsed) in ("", "unauthorized") or is_ok(parsed):
                 parsed = {**parsed, "errorCode": resp.status_code}
                 if not any(parsed.get(k) for k in ("message", "errorMessage", "msg")):
                     parsed["errorMessage"] = "访问被拒绝，请手动确认登录"
@@ -129,9 +134,16 @@ class CemHttpTransport:
     def _write_log(self, rr: RealResponse) -> None:
         if not self.log_dir:
             return
-        # The scheduler already records success. Keep all failures, but avoid
-        # a new file for every routine acknowledgement.
-        if rr.path == UPDATE_SESSION_STATUS_PATH and rr.status_code == 200 and is_ok(rr.response):
+        reason = auth_reason(rr.response)
+        status_update = rr.path == UPDATE_SESSION_STATUS_PATH
+        release = status_update and any(
+            isinstance(item, Mapping) and item.get("connectStatus") is False
+            for item in rr.request.get("connectList") or ()
+        )
+        ok = 200 <= rr.status_code < 300 and is_ok(rr.response) and not reason
+        # No new files for normal heartbeats. A disconnect/logout is a rare
+        # state transition; keep only non-identifying evidence of its meaning.
+        if status_update and ok and not release and rr.request.get("loginStatus") != "0":
             return
         self.seq += 1
         record = {
@@ -139,10 +151,18 @@ class CemHttpTransport:
             "path": rr.path,
             "statusCode": rr.status_code,
         }
-        if rr.path in _AUTH_PATHS or rr.status_code in (401, 403) or auth_denied(rr.response):
-            record["ok"] = is_ok(rr.response)
-            if isinstance(rr.response, dict):
-                record["errorCode"] = rr.response.get("errorCode")
+        if rr.path in _AUTH_PATHS or status_update or rr.status_code in (401, 403) or reason:
+            record["ok"] = ok
+            code = response_error_code(rr.response)
+            if not code and ok and isinstance(rr.response, Mapping):
+                code = str(rr.response.get("errorCode", rr.response.get("code", "")))
+            if code in {"200", "400", "401", "403", "408", "429", "500", "502", "503", "504", "30002009"}:
+                record["errorCode"] = int(code)
+            if reason:
+                record["authReason"] = reason
+            if status_update:
+                record["event"] = "logout" if rr.request.get("loginStatus") == "0" else (
+                    "disconnect" if release else "status")
         else:
             record["request"] = redact(dict(rr.request))
             record["response"] = redact(rr.response)

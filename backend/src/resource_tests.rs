@@ -256,6 +256,27 @@ async fn denied_account_sleeps_through_scheduler_wakes_until_login() {
 }
 
 #[tokio::test]
+async fn control_plane_errors_do_not_reset_backoff_just_because_the_holder_is_live() {
+    let f = Fixture::new();
+    let a = f.account();
+    let s = &f.state;
+    let mut schedule = s.schedule.lock().await;
+    let warning = json!({"ok":true, "data":{"action":"heartbeat","control_ok":false}});
+    fs::write(f.root.join("reply"), format!("{warning}\n")).unwrap();
+    for failures in 1..=5 {
+        let row = run_and_schedule(s, &a, &mut schedule).await.unwrap();
+        assert_eq!(row.status, "control_error");
+        assert_eq!(schedule[&a.id].failures, failures);
+    }
+    assert!(schedule[&a.id].at > Instant::now() + Duration::from_secs(75));
+    fs::remove_file(f.root.join("reply")).unwrap();
+    run_and_schedule(s, &a, &mut schedule).await.unwrap();
+    assert_eq!(schedule[&a.id].failures, 0);
+    assert_eq!(f.lines("starts").len(), 1);
+    s.bridge.shutdown().await;
+}
+
+#[tokio::test]
 async fn boot_and_settle_do_not_inherit_past_failure_streaks() {
     let f = Fixture::new();
     let a = f.account();
