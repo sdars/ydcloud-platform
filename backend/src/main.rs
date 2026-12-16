@@ -191,6 +191,12 @@ struct SelectMachineReq {
 }
 
 #[derive(Deserialize)]
+struct AutoPowerReq {
+    machine_id: String,
+    enabled: bool,
+}
+
+#[derive(Deserialize)]
 struct OperateReq {
     operate: String,
 }
@@ -962,6 +968,39 @@ async fn api_select_machine(
     }
 }
 
+async fn api_auto_power_on(
+    State(state): State<AppState>, headers: HeaderMap, Path(id): Path<String>, Json(req): Json<AutoPowerReq>,
+) -> Response {
+    let user = match current_user(&state, &headers).await {
+        Ok(u) => u,
+        Err(e) => return e,
+    };
+    let mut schedule = state.schedule.lock().await;
+    let account = match state.db.get_cloud_account(&id) {
+        Ok(Some(a)) => a,
+        Ok(None) => return err(StatusCode::NOT_FOUND, "账号不存在"),
+        Err(e) => return err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    };
+    if let Err(e) = ensure_account_access(&user, &account) { return e; }
+    if req.machine_id.trim().is_empty() || account.machine_id.as_deref() != Some(req.machine_id.as_str()) {
+        return err(StatusCode::CONFLICT, "绑定桌面已变化，请刷新后确认目标");
+    }
+    let updated = match state.db.set_auto_power_on(&id, &req.machine_id, req.enabled) {
+        Ok(a) => a,
+        Err(e) => return err(StatusCode::CONFLICT, e.to_string()),
+    };
+    let message = if req.enabled { "已允许守护在确认关机时开机" } else { "已关闭自动开机" };
+    let _ = state.db.add_job_log(&account.tenant_id, &id, "auto_power_on", true, message, json!({"enabled":req.enabled}));
+    if !account.auto_power_on && req.enabled && updated.enabled && account.status == "powered_off" {
+        wake_account(&state, &mut schedule, &id);
+    }
+    ok(updated).into_response()
+}
+
+fn manual_shutdown(operation: &str) -> bool {
+    matches!(operation.trim().to_ascii_lowercase().replace(['-', '_'], "").as_str(), "shutdown" | "poweroff" | "关机")
+}
+
 async fn api_operate(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -984,6 +1023,17 @@ async fn api_operate(
     if account.status == "ticket_pending" {
         return err(StatusCode::CONFLICT, "登录尚未完成，请等待守护重试或稍后重新发现云桌面");
     }
+    // Persist the operator’s intent before sending: even a lost shutdown
+    // acknowledgement must not cause the scheduler to boot the machine.
+    if manual_shutdown(&req.operate) {
+        if let Err(e) = state.db.set_auto_power_on(&id, "", false) {
+            return err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string());
+        }
+        if account.auto_power_on {
+            let _ = state.db.add_job_log(&account.tenant_id, &id, "auto_power_on", true,
+                "手动关机已取消自动开机", json!({"enabled":false}));
+        }
+    }
     let runtime = state.db.account_runtime_dir(&id);
     match state.bridge.operate(&runtime, &id, &req.operate).await {
         Ok(res) => {
@@ -995,7 +1045,7 @@ async fn api_operate(
                 wake_account(&state, &mut schedule, &id);
             }
             if res.ok {
-                if res.data["operate"] == "available" && matches!(account.status.as_str(), "powered_off" | "power_stopping") {
+                if res.data["operate"] == "available" && matches!(account.status.as_str(), "powered_off" | "power_stopping" | "power_unconfirmed") {
                     wake_account(&state, &mut schedule, &id);
                 }
                 ok(res.data).into_response()
@@ -1029,7 +1079,9 @@ async fn api_connect_now(State(state): State<AppState>, headers: HeaderMap, Path
             // The schedule lock is still held: read the result of this tick,
             // not a later login. Other desktop backoffs remain failures.
             match state.db.get_cloud_account(&id) {
-                Ok(Some(a)) if a.status == "ticket_pending" => (StatusCode::ACCEPTED, ok(a)).into_response(),
+                Ok(Some(a)) if matches!(a.status.as_str(), "ticket_pending" | "power_starting") => {
+                    (StatusCode::ACCEPTED, ok(a)).into_response()
+                }
                 _ => err(StatusCode::BAD_GATEWAY, e.message),
             }
         }
@@ -1175,6 +1227,7 @@ fn tick_status(res: &BridgeResult) -> &'static str {
         (false, "powered_off") => "powered_off",
         (false, "power_starting") => "power_starting",
         (false, "power_stopping") => "power_stopping",
+        (false, "power_unconfirmed") => "power_unconfirmed",
         (false, "settling") => "settling",
         (false, "control_error") => "control_error",
         (false, "machine_missing") => "machine_missing",
@@ -1537,6 +1590,7 @@ async fn run_server() -> anyhow::Result<()> {
         .route("/accounts/:id/two-factor", post(api_two_factor))
         .route("/accounts/:id/discover", post(api_discover))
         .route("/accounts/:id/select-machine", post(api_select_machine))
+        .route("/accounts/:id/auto-power-on", post(api_auto_power_on))
         .route("/accounts/:id/operate", post(api_operate))
         .route("/accounts/:id/connect-now", post(api_connect_now))
         .route("/accounts/:id/enable", post(api_enable))

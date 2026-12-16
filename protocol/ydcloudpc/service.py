@@ -126,6 +126,33 @@ class DesktopUnavailable(RuntimeError):
         self.action = action
 
 
+POWER_OFF = {"shutdown", "stopped", "poweredoff", "已关机"}
+
+
+def _power_flags(rows):
+    return {str(m[key]).strip().lower().replace("_", "").replace("-", "") for m in rows
+            for key in ("resourceStatus", "resourceStatusCn", "machineStatus") if str(m[key]).strip()}
+
+
+def confirmed_off(response: Any, account: AccountConfig) -> bool:
+    """Display hints may be permissive. Power changes require explicit, consistent evidence."""
+    if not account.machine_id or account.resource_pool_uid or not is_ok(response) or auth_denied(response):
+        return False
+    body = response_body(response)
+    for envelope in (response, body):
+        if isinstance(envelope, Mapping) and (envelope.get("success") is False or
+                str(envelope.get("state", "")).lower() in {"error", "exception", "failed", "false"}):
+            return False
+    rows = [m for m in extract_machine_candidates(response, explicit_power=True)
+            if str(m["machineId"]) == str(account.machine_id)]
+    if len(rows) != 1:
+        return False
+    if account.instance_id and str(rows[0]["instanceId"]) != str(account.instance_id):
+        return False
+    flags = _power_flags(rows)
+    return bool(flags) and flags.issubset(POWER_OFF)
+
+
 def check_desktop_ready(response: Any, machine_id: str | None) -> None:
     """Use the bound machine only. A transitional resource overrides available."""
     require_authorized(response)
@@ -136,13 +163,12 @@ def check_desktop_ready(response: Any, machine_id: str | None) -> None:
     rows = [m for m in extract_machine_candidates(response) if str(m["machineId"]) == str(machine_id)]
     if not rows:
         raise DesktopUnavailable("machine_missing", "未找到绑定的云桌面，请检查资源绑定")
-    flags = {str(m[key]).strip().lower() for m in rows
-             for key in ("resourceStatus", "resourceStatusCn", "machineStatus")}
+    flags = _power_flags(rows)
     if flags & {"onavailable", "onrestart", "starting", "restarting", "开机中", "重启中"}:
         raise DesktopUnavailable("power_starting", "云桌面正在启动，等待就绪")
     if flags & {"onshutdown", "stopping", "shuttingdown", "关机中"}:
         raise DesktopUnavailable("power_stopping", "云桌面正在关机")
-    if flags & {"shutdown", "stopped", "poweredoff", "已关机"}:
+    if flags & POWER_OFF:
         raise DesktopUnavailable("powered_off", "云桌面已关机，请确认后手动开机")
 
 
@@ -594,7 +620,7 @@ def response_message(resp: Any) -> str:
     return ""
 
 
-def extract_machine_candidates(obj: Any) -> list[dict[str, Any]]:
+def extract_machine_candidates(obj: Any, *, explicit_power: bool = False) -> list[dict[str, Any]]:
     out: list[dict[str, Any]] = []
 
     def walk(x: Any) -> None:
@@ -609,11 +635,11 @@ def extract_machine_candidates(obj: Any) -> list[dict[str, Any]]:
         elif isinstance(x, dict):
             if any(k in x for k in ("machineId", "machineName", "instanceId", "resourcePoolUid")):
                 out.append({
-                    "machineId": x.get("machineId") or x.get("id") or "",
+                    "machineId": x.get("machineId") or (None if explicit_power else x.get("id")) or "",
                     "machineName": x.get("machineName") or x.get("name") or x.get("desktopName") or "",
                     "instanceId": x.get("instanceId") or "",
                     "resourcePoolUid": x.get("resourcePoolUid") or x.get("resourcePoolId") or "",
-                    "resourceStatus": x.get("resourceStatus") or x.get("status") or "",
+                    "resourceStatus": x.get("resourceStatus") or (None if explicit_power else x.get("status")) or "",
                     "machineStatus": x.get("machineStatus") or "",
                     "resourceStatusCn": x.get("resourceStatusCn") or "",
                 })

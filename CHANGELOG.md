@@ -1,5 +1,11 @@
 # Changelog
 
+## v1.0.7 — 2026-12-17
+
+- Add per-desktop, opt-in power-on for enabled accounts in both keepalive modes. An authenticated, unambiguous off state is required; transport loss never triggers a restart.
+- Persist the attempt before sending, reuse the next scheduled tick to check readiness, and do not replay uncertain commands. A platform shutdown or binding change revokes the grant.
+- Show boot progress separately from connectivity, and distinguish pending approval, waiting for power and unconfirmed power requests.
+
 ## v1.0.6 — 2026-12-16
 
 - Preserve the ticket exchange deadline when verification succeeds but the first access-token request is throttled, unavailable or times out. Retry only the exchange on the existing schedule.

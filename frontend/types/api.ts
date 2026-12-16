@@ -23,6 +23,7 @@ export interface CloudAccount {
   mode: string
   interval_seconds: number
   enabled: boolean
+  auto_power_on: boolean
   machine_id: string | null
   machine_name: string | null
   instance_id: string | null

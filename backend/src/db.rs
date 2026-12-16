@@ -35,6 +35,7 @@ pub struct CloudAccount {
     pub mode: String,
     pub interval_seconds: i64,
     pub enabled: bool,
+    pub auto_power_on: bool,
     pub machine_id: Option<String>,
     pub machine_name: Option<String>,
     pub instance_id: Option<String>,
@@ -60,7 +61,7 @@ impl CloudAccount {
 
     fn needs_attention(&self) -> bool {
         self.login_incomplete() || matches!(self.status.as_str(),
-            "error" | "auth_expired" | "control_error" | "powered_off" | "power_stopping" | "machine_missing")
+            "error" | "auth_expired" | "control_error" | "powered_off" | "power_stopping" | "power_unconfirmed" | "machine_missing")
     }
 }
 
@@ -87,6 +88,17 @@ fn hash_password(password: &str, salt: &str) -> String {
 fn new_salt() -> String {
     hex::encode(Uuid::new_v4().as_bytes())
 }
+
+// Existing accounts have no power grant. A grant names the exact desktop,
+// never a tenant, resource pool or whatever machine might be selected later.
+const ACCOUNT_SELECT: &str = "SELECT a.id, a.tenant_id, a.label, a.username, a.auth_type, a.mode,
+    a.interval_seconds, a.enabled, coalesce(length(a.password_enc),0)>0, a.machine_id, a.machine_name,
+    a.instance_id, a.resource_pool_uid, a.status, a.last_error, a.last_ok_at, a.last_run_at,
+    a.connect_id, a.created_at, a.updated_at,
+    EXISTS(SELECT 1 FROM settings s JOIN tenants t ON t.id=a.tenant_id
+        WHERE s.key='auto_power_on:' || a.id AND s.value=a.machine_id AND length(trim(s.value))>0
+          AND t.status='active' AND coalesce(a.resource_pool_uid,'')='')
+    FROM cloud_accounts a";
 
 impl Db {
     pub fn open(data_dir: impl AsRef<Path>) -> Result<Self> {
@@ -376,41 +388,26 @@ impl Db {
 
     pub fn get_cloud_account(&self, id: &str) -> Result<Option<CloudAccount>> {
         let conn = self.conn.lock().map_err(|_| anyhow!("db lock"))?;
-        let row = conn
-            .query_row(
-                "SELECT id, tenant_id, label, username, auth_type, mode, interval_seconds, enabled,
-                        password_enc, machine_id, machine_name, instance_id, resource_pool_uid,
-                        status, last_error, last_ok_at, last_run_at, connect_id, created_at, updated_at
-                 FROM cloud_accounts WHERE id=?1",
-                params![id],
-                |r| {
-                    let password_enc: Option<String> = r.get(8)?;
-                    Ok(CloudAccount {
-                        id: r.get(0)?,
-                        tenant_id: r.get(1)?,
-                        label: r.get(2)?,
-                        username: r.get(3)?,
-                        auth_type: r.get(4)?,
-                        mode: r.get(5)?,
-                        interval_seconds: r.get(6)?,
-                        enabled: r.get::<_, i64>(7)? != 0,
-                        machine_id: r.get(9)?,
-                        machine_name: r.get(10)?,
-                        instance_id: r.get(11)?,
-                        resource_pool_uid: r.get(12)?,
-                        status: r.get(13)?,
-                        last_error: r.get(14)?,
-                        last_ok_at: r.get(15)?,
-                        last_run_at: r.get(16)?,
-                        connect_id: r.get(17)?,
-                        has_password: password_enc.as_ref().map(|s| !s.is_empty()).unwrap_or(false),
-                        created_at: r.get(18)?,
-                        updated_at: r.get(19)?,
-                    })
-                },
-            )
-            .optional()?;
+        let row = conn.query_row(&format!("{ACCOUNT_SELECT} WHERE a.id=?1"), params![id], map_account).optional()?;
         Ok(row)
+    }
+
+    pub fn set_auto_power_on(&self, id: &str, machine: &str, enabled: bool) -> Result<CloudAccount> {
+        let conn = self.conn.lock().map_err(|_| anyhow!("db lock"))?;
+        if enabled {
+            let changed = conn.execute(
+                "INSERT OR REPLACE INTO settings(key,value)
+                 SELECT 'auto_power_on:' || a.id, a.machine_id FROM cloud_accounts a JOIN tenants t ON a.tenant_id=t.id
+                 WHERE a.id=?1 AND a.machine_id=?2 AND length(trim(a.machine_id))>0
+                   AND coalesce(a.resource_pool_uid,'')='' AND t.status='active'",
+                params![id, machine],
+            )?;
+            if changed != 1 { return Err(anyhow!("需要活跃租户和当前独立绑定的桌面")); }
+        } else {
+            conn.execute("DELETE FROM settings WHERE key='auto_power_on:' || ?1", params![id])?;
+        }
+        drop(conn);
+        self.get_cloud_account(id)?.ok_or_else(|| anyhow!("account not found"))
     }
 
     pub fn get_account_password(&self, id: &str) -> Result<Option<String>> {
@@ -438,31 +435,11 @@ impl Db {
 
     pub fn list_cloud_accounts(&self, tenant_id: Option<&str>) -> Result<Vec<CloudAccount>> {
         let conn = self.conn.lock().map_err(|_| anyhow!("db lock"))?;
-        let mut out = Vec::new();
-        if let Some(tid) = tenant_id {
-            let mut stmt = conn.prepare(
-                "SELECT id, tenant_id, label, username, auth_type, mode, interval_seconds, enabled,
-                        password_enc, machine_id, machine_name, instance_id, resource_pool_uid,
-                        status, last_error, last_ok_at, last_run_at, connect_id, created_at, updated_at
-                 FROM cloud_accounts WHERE tenant_id=?1 ORDER BY created_at DESC",
-            )?;
-            let rows = stmt.query_map(params![tid], map_account)?;
-            for r in rows {
-                out.push(r?);
-            }
-        } else {
-            let mut stmt = conn.prepare(
-                "SELECT id, tenant_id, label, username, auth_type, mode, interval_seconds, enabled,
-                        password_enc, machine_id, machine_name, instance_id, resource_pool_uid,
-                        status, last_error, last_ok_at, last_run_at, connect_id, created_at, updated_at
-                 FROM cloud_accounts ORDER BY created_at DESC",
-            )?;
-            let rows = stmt.query_map([], map_account)?;
-            for r in rows {
-                out.push(r?);
-            }
-        }
-        Ok(out)
+        let mut stmt = conn.prepare(&format!(
+            "{ACCOUNT_SELECT} WHERE (?1 IS NULL OR a.tenant_id=?1) ORDER BY a.created_at DESC"
+        ))?;
+        let rows = stmt.query_map(params![tenant_id], map_account)?;
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
     }
 
     pub fn enabled_account_ids(&self) -> Result<std::collections::BTreeSet<String>> {
@@ -515,6 +492,17 @@ impl Db {
             conn.execute(
                 "UPDATE cloud_accounts SET password_enc=?1, updated_at=?2 WHERE id=?3",
                 params![v, now, id],
+            )?;
+        }
+        // Rebinding must revoke the grant even if the old machine is later reselected.
+        if machine_id.is_some() || instance_id.is_some() || resource_pool_uid.is_some() {
+            conn.execute(
+                "DELETE FROM settings WHERE key='auto_power_on:' || ?1 AND EXISTS (
+                    SELECT 1 FROM cloud_accounts WHERE id=?1 AND (
+                       (?2 IS NOT NULL AND ?2<>coalesce(machine_id,'')) OR
+                       (?3 IS NOT NULL AND ?3<>coalesce(instance_id,'')) OR
+                       (?4 IS NOT NULL AND ?4<>coalesce(resource_pool_uid,''))))",
+                params![id, machine_id, instance_id, resource_pool_uid],
             )?;
         }
         if let Some(v) = machine_id {
@@ -575,6 +563,7 @@ impl Db {
 
     pub fn delete_cloud_account(&self, id: &str) -> Result<()> {
         let conn = self.conn.lock().map_err(|_| anyhow!("db lock"))?;
+        conn.execute("DELETE FROM settings WHERE key='auto_power_on:' || ?1", params![id])?;
         conn.execute("DELETE FROM cloud_accounts WHERE id=?1", params![id])?;
         Ok(())
     }
@@ -745,7 +734,6 @@ impl Db {
 }
 
 fn map_account(r: &rusqlite::Row<'_>) -> rusqlite::Result<CloudAccount> {
-    let password_enc: Option<String> = r.get(8)?;
     Ok(CloudAccount {
         id: r.get(0)?,
         tenant_id: r.get(1)?,
@@ -764,7 +752,8 @@ fn map_account(r: &rusqlite::Row<'_>) -> rusqlite::Result<CloudAccount> {
         last_ok_at: r.get(15)?,
         last_run_at: r.get(16)?,
         connect_id: r.get(17)?,
-        has_password: password_enc.as_ref().map(|s| !s.is_empty()).unwrap_or(false),
+        has_password: r.get(8)?,
+        auto_power_on: r.get(20)?,
         created_at: r.get(18)?,
         updated_at: r.get(19)?,
     })

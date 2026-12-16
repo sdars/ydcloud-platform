@@ -63,6 +63,7 @@ const STATUS_META: Record<string, StatusMeta> = {
   auth_expired: { label: '登录已过期，待恢复', tone: 'warning' },
   auth_renewed: { label: '凭据已更新，待确认', tone: 'info' },
   ticket_pending: { label: '待换取访问凭据', tone: 'warning' },
+  power_unconfirmed: { label: '开机待确认', tone: 'warning' },
   power_starting: { label: '开机中', tone: 'info' },
   power_stopping: { label: '关机中', tone: 'warning' },
   powered_off: { label: '已关机', tone: 'warning' },
@@ -89,6 +90,7 @@ const ACTION_LABELS: Record<string, string> = {
   two_factor: '双因子验证',
   discover: '发现云桌面',
   select_machine: '选择云桌面',
+  auto_power_on: '自动开机设置',
   operate: '执行设备操作',
   enable: '启用账号',
   disable: '停用账号',
@@ -247,7 +249,7 @@ export function useFormatters() {
 
   function accountAttention(account: CloudAccount): boolean {
     return loginPaused(account.status) || ['error', 'auth_expired', 'ticket_pending', 'control_error', 'powered_off',
-      'power_stopping', 'machine_missing'].includes(account.status)
+      'power_stopping', 'power_unconfirmed', 'machine_missing'].includes(account.status)
   }
 
   function exchangeNotice(account: Pick<CloudAccount, 'enabled'>): string {

@@ -50,7 +50,7 @@ from ydcloudpc.recovery import (
 from ydcloudpc.scheduler import CloudPcRunner
 from ydcloudpc.service import (
     AuthenticationRequired, CloudPcProtocolClient, DesktopUnavailable, ProtocolError,
-    check_desktop_ready, is_ok, require_authorized, response_error_code, response_message, selected_machine,
+    check_desktop_ready, confirmed_off, is_ok, require_authorized, response_error_code, response_message, selected_machine,
 )
 
 
@@ -399,7 +399,11 @@ def _desktop_failure_reason(desktop: Any, status: dict[str, Any] | None) -> str:
     return str(redact(" ".join(reason.split())))[:300]
 
 
-def _mark_desktop_success(state: SessionState) -> None:
+def _mark_desktop_success(state: SessionState, machine_id: str | None) -> None:
+    # A real live holder + registration ends an outage. A transient status
+    # change, login or new worker alone must never re-arm a power command.
+    if machine_id and state.power_target == machine_id:
+        state.power_result = ""
     state.desktop_fail_streak = 0
     state.desktop_retry_at = 0.0
     state.desktop_last_failure_kind = ""
@@ -662,13 +666,59 @@ def cmd_select_machine(args: argparse.Namespace) -> None:
                "instance_id": account.instance_id, "resource_pool_uid": account.resource_pool_uid})
 
 
+BOOT_WAIT = 180
+BOOT_COOLDOWN = 900
+
+
+def _begin_boot(store, account: AccountConfig, state: SessionState) -> None:
+    # Consume before I/O. Unknown outcome includes a crash between send and save.
+    state.power_target = account.machine_id
+    state.power_attempt_at = time.time()
+    state.power_result = "unconfirmed"
+    store.save_state(account.account_id, state)
+
+
+def _auto_boot(store, client, device_info) -> tuple[str, int, str, str]:
+    """Called only after a fresh, authenticated powered_off verdict; never on transport failure."""
+    state, account = client.state, client.account
+    if not confirmed_off(device_info, account):
+        return "power_unconfirmed", 300, "ambiguous", "电源信息或绑定目标不一致，未自动开机"
+    if state.power_target == account.machine_id:
+        age = time.time() - state.power_attempt_at
+        if state.power_result:
+            if state.power_result == "accepted" and age < BOOT_WAIT:
+                return "power_starting", 30, "waiting", "云端已受理开机，等待桌面就绪"
+            return "power_unconfirmed", 300, "held", "本次关机已尝试开机，尚未确认恢复，不重复下发"
+        if age < BOOT_COOLDOWN:
+            return "powered_off", min(BOOT_COOLDOWN, math.ceil(BOOT_COOLDOWN - age)), "cooldown", "开机冷却中，到期后重新核对电源状态"
+    _begin_boot(store, account, state)
+    try:
+        response = client.resource_operate("available")
+        require_authorized(response)
+    except (ProtocolError, RequestException, TimeoutError, ConnectionError, ValueError, OSError):
+        return "power_unconfirmed", 300, "unconfirmed", "开机结果未确认，仅复查状态，不重复下发"
+    if not is_ok(response) or response.get("success") is False:
+        state.power_result = "refused"
+        return "power_unconfirmed", 300, "refused", "云端未确认受理开机，请检查资源权限或状态"
+    state.power_result = "accepted"
+    return "power_starting", 30, "accepted", "已向绑定桌面发送开机请求，等待云端就绪"
+
+
 def cmd_operate(args: argparse.Namespace) -> None:
     store, client, account, device, state, _ = build_client(args)
     op = normalize_machine_operate(args.operate)
     try:
         _require_session(store, client, args)
+        if op == "available" and account.machine_id:
+            if (state.power_target == account.machine_id and state.power_result
+                    and time.time() - state.power_attempt_at < BOOT_WAIT):
+                out(False, {"operate": op}, "已有开机请求，等待云端确认，请勿重复提交")
+                return
+            _begin_boot(store, account, state)
         resp = client.resource_operate(op)
         require_authorized(resp)
+        if op == "available" and account.machine_id:
+            state.power_result = "accepted" if is_ok(resp) else "refused"
     except AuthenticationRequired as exc:
         _auth_failure(store, client, args, exc)
         return
@@ -822,10 +872,10 @@ def apply_settings(account: AccountConfig, args: argparse.Namespace) -> None:
     if settings:
         account.mode = settings["mode"]
         account.interval_seconds = max(5, int(settings["interval_seconds"]))
-        if settings.get("machine_id"):
+        if "machine_id" in settings:
             for key in ("machine_id", "machine_name", "instance_id", "resource_pool_uid"):
-                if settings.get(key):
-                    setattr(account, key, settings[key])
+                if key in settings:
+                    setattr(account, key, settings[key] or None)
 
 
 def cmd_keepalive_tick(args: argparse.Namespace) -> None:
@@ -902,7 +952,22 @@ def cmd_keepalive_tick(args: argparse.Namespace) -> None:
             # Check authorization before changing any prior registration. Reuse
             # this one response for power classification and desktop discovery.
             device_info = client.get_device_info()
-            check_desktop_ready(device_info, account.machine_id)
+            try:
+                check_desktop_ready(device_info, account.machine_id)
+            except DesktopUnavailable as exc:
+                # Only the control plane can opt this exact binding into boot.
+                # Never infer authorization from a CLI mode or cached machine.
+                settings = getattr(args, "settings", None) or {}
+                if (exc.action != "powered_off" or settings.get("auto_power_on") is not True
+                        or settings.get("machine_id") != account.machine_id):
+                    raise
+                state.auth_refresh_pending = False
+                action, delay, outcome, message = _auto_boot(store, client, device_info)
+                save_all(store, args.account_id, account, device, state)
+                out(False, {"mode": mode, "action": action, "power_state": "powered_off",
+                            "auto_power_on": outcome, "retry_after": delay,
+                            "connect_id": state.last_connect_id, **_close_evidence(args.runtime)}, message)
+                return
 
         # 持续模式：已有连接只做 CEM 心跳，不重复拉 CSAP、不抢 holder。
         # 周期模式：为避免云电脑停在登录认证，同样保持连接/桌面会话。
@@ -917,7 +982,7 @@ def cmd_keepalive_tick(args: argparse.Namespace) -> None:
                 )
                 # The live CAG holder is authoritative.  A CEM reporting
                 # outage must not tear down a healthy desktop.
-                _mark_desktop_success(client.state)
+                _mark_desktop_success(client.state, account.machine_id)
                 save_all(store, args.account_id, account, device, client.state)
                 out(True, {
                     "mode": mode,
@@ -956,7 +1021,7 @@ def cmd_keepalive_tick(args: argparse.Namespace) -> None:
             )
             control_ok = is_ok(resp)
             control_message = response_message(resp) if not control_ok else ""
-            _mark_desktop_success(client.state)
+            _mark_desktop_success(client.state, account.machine_id)
             save_all(store, args.account_id, account, device, client.state)
             out(True, {
                 "mode": mode,

@@ -298,6 +298,92 @@ async fn boot_and_settle_do_not_inherit_past_failure_streaks() {
 }
 
 #[tokio::test]
+async fn power_permission_is_a_per_binding_opt_in_not_a_mode_or_cached_setting() {
+    let f = Fixture::new();
+    let a = f.account();
+    let s = &f.state;
+    assert!(!a.auto_power_on);
+    assert!(s.db.set_auto_power_on(&a.id, "wrong", true).is_err());
+    let grant = s.db.set_auto_power_on(&a.id, "machine", true).unwrap();
+    assert!(grant.auto_power_on);
+    assert!(s.db.list_cloud_accounts(Some(&a.tenant_id)).unwrap()[0].auto_power_on);
+    let runtime = s.db.account_runtime_dir(&a.id);
+    for (account, allowed) in [
+        (a.clone(), false), (grant.clone(), true),
+        (CloudAccount { mode: "periodic".into(), ..grant.clone() }, true),
+        (CloudAccount { enabled: false, ..grant.clone() }, false),
+        (CloudAccount { status: "need_trust".into(), ..grant.clone() }, false),
+        (CloudAccount { resource_pool_uid: Some("pool".into()), ..grant.clone() }, false),
+    ] {
+        s.bridge.keepalive_tick(&runtime, &account).await.unwrap();
+        let req: Value = serde_json::from_str(f.lines("requests").last().unwrap()).unwrap();
+        assert_eq!(req["settings"]["auto_power_on"], allowed);
+    }
+    assert_eq!(f.lines("starts").len(), 1);
+    s.db.set_tenant_status(&a.tenant_id, "disabled").unwrap();
+    assert!(!s.db.get_cloud_account(&a.id).unwrap().unwrap().auto_power_on);
+    assert!(s.db.set_auto_power_on(&a.id, "machine", true).is_err());
+    s.db.set_tenant_status(&a.tenant_id, "active").unwrap();
+    for target in ["changed", "machine"] {
+        let switched = s.db.update_cloud_account(&a.id, None, None, None, None, None,
+            Some(target), None, None, None, None, None, None, None, None).unwrap();
+        assert!(!switched.auto_power_on);
+    }
+    s.bridge.shutdown().await;
+}
+
+#[tokio::test]
+async fn manual_shutdown_disarms_boot_before_a_lost_reply() {
+    let f = Fixture::new();
+    let a = f.account();
+    let s = &f.state;
+    let mut headers = HeaderMap::new();
+    let session = s.db.create_session(&a.tenant_id, 1).unwrap();
+    headers.insert("x-session-token", session.parse().unwrap());
+    for (machine, status) in [("old", StatusCode::CONFLICT), ("machine", StatusCode::OK)] {
+        let req = AutoPowerReq { machine_id: machine.into(), enabled: true };
+        let r = api_auto_power_on(State(s.clone()), headers.clone(), Path(a.id.clone()), Json(req)).await;
+        assert_eq!(r.status(), status);
+    }
+    assert!(s.db.get_cloud_account(&a.id).unwrap().unwrap().auto_power_on);
+    for op in ["shutdown", "powerOff", "power-off", "power_off", "关机"] { assert!(manual_shutdown(op)); }
+    for op in ["available", "restart", "reload", "checkDetail"] { assert!(!manual_shutdown(op)); }
+    let req = OperateReq { operate: "shutdown".into() };
+    // The fixture rejects non-worker calls, simulating a lost power response.
+    let r = api_operate(State(s.clone()), headers, Path(a.id.clone()), Json(req)).await;
+    assert_eq!(r.status(), StatusCode::BAD_GATEWAY);
+    assert!(!s.db.get_cloud_account(&a.id).unwrap().unwrap().auto_power_on);
+    s.bridge.shutdown().await;
+}
+
+#[tokio::test]
+async fn boot_request_is_not_online_and_the_scheduler_reuses_its_existing_worker() {
+    let f = Fixture::new();
+    let a = f.account();
+    let s = &f.state;
+    s.db.set_auto_power_on(&a.id, "machine", true).unwrap();
+    let mut headers = HeaderMap::new();
+    let session = s.db.create_session(&a.tenant_id, 1).unwrap();
+    headers.insert("x-session-token", session.parse().unwrap());
+    let boot = json!({"ok":false,"data":{"action":"power_starting","auto_power_on":"accepted","retry_after":30}});
+    fs::write(f.root.join("reply"), format!("{boot}\n")).unwrap();
+    let start = Instant::now();
+    let r = api_connect_now(State(s.clone()), headers, Path(a.id.clone())).await;
+    assert_eq!(r.status(), StatusCode::ACCEPTED);
+    assert!(run_due_accounts(s).await.unwrap().unwrap() >= start + Duration::from_secs(30));
+    assert_eq!(f.lines("requests").len(), 1);
+    assert_eq!(s.db.get_cloud_account(&a.id).unwrap().unwrap().status, "power_starting");
+    assert!(!s.db.desktops_ready().unwrap());
+    let held = json!({"ok":false,"data":{"action":"power_unconfirmed","retry_after":300}});
+    fs::write(f.root.join("reply"), format!("{held}\n")).unwrap();
+    s.schedule.lock().await.clear();
+    assert!(run_due_accounts(s).await.unwrap().unwrap() >= start + Duration::from_secs(300));
+    assert_eq!(s.db.dashboard_stats(None).unwrap()["error_accounts"], 1);
+    assert_eq!(f.lines("starts").len(), 1);
+    s.bridge.shutdown().await;
+}
+
+#[tokio::test]
 async fn readiness_requires_live_fresh_status_for_every_enabled_account() {
     let f = Fixture::new();
     let a = f.account();

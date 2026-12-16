@@ -115,6 +115,10 @@ class SessionState:
     desktop_last_error: str = ""
     desktop_last_restart_at: float = 0.0
     desktop_restart_count: int = 0
+    # One boot request per outage, including a lost reply or worker exit.
+    power_target: str | None = None
+    power_attempt_at: float = 0.0
+    power_result: str = ""
     # A renewed ticket must be accepted before another automatic exchange.
     auth_refresh_pending: bool = False
     auth_required: bool = False

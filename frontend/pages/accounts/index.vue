@@ -114,6 +114,7 @@ async function connectNow(account: CloudAccount) {
     const updated = await request<CloudAccount>(`/api/accounts/${account.id}/connect-now`, { method: 'POST' })
     accounts.value = accounts.value.map((item) => item.id === updated.id ? updated : item)
     if (updated.status === 'ticket_pending') toast.info(statusMeta(updated.status).label, exchangeNotice(updated))
+    else if (updated.status === 'power_starting') toast.info('云桌面正在启动', '开机不代表已连接，请等待云端就绪。')
     else if (updated.status === 'control_error') toast.info('状态上报异常', safeText(updated.last_error))
     else if (['logged_in', 'ready'].includes(updated.status)) toast.info('已登录', '等待下次守护确认桌面连接')
     else toast.success('保活已执行', `${safeDisplay(account.label)} 的运行状态已更新`)

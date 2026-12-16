@@ -9,7 +9,7 @@ useHead({ title: '云账号详情' })
 
 type TabKey = 'overview' | 'session' | 'diagnostics'
 type VerifyMode = 'sms' | 'trust' | 'two-factor'
-type ConfirmKey = 'disable' | 'delete' | 'shutdown' | 'restart' | 'reload'
+type ConfirmKey = 'enableBoot' | 'disableBoot' | 'disable' | 'delete' | 'shutdown' | 'restart' | 'reload'
 type OperationKey = 'available' | 'shutdown' | 'restart' | 'reload' | 'connect' | 'checkDetail' | 'practicalFunction'
 
 const route = useRoute()
@@ -48,7 +48,7 @@ const logDrawerOpen = ref(false)
 const selectedLog = ref<JobLog | null>(null)
 const menuOpen = ref(false)
 const menuRoot = ref<HTMLElement | null>(null)
-const pendingConfirm = ref<{ key: ConfirmKey; title: string; message: string; label: string } | null>(null)
+const pendingConfirm = ref<{ key: ConfirmKey; machine?: string | null; title: string; message: string; label: string } | null>(null)
 const confirmBusy = ref(false)
 
 const tabs: Array<{ key: TabKey; label: string; icon: string }> = [
@@ -189,6 +189,7 @@ async function connectNow() {
     const updated = await request<CloudAccount>(`/api/accounts/${account.value.id}/connect-now`, { method: 'POST' })
     if (detail.value) detail.value.account = updated
     if (updated.status === 'ticket_pending') toast.info(statusMeta(updated.status).label, exchangeNotice(updated))
+    else if (updated.status === 'power_starting') toast.info('云桌面正在启动', '开机不代表已连接，请等待云端就绪。')
     else if (updated.status === 'control_error') toast.info('状态上报异常', safeText(updated.last_error))
     else if (['logged_in', 'ready'].includes(updated.status)) toast.info('已登录', '等待下次守护确认桌面连接')
     else toast.success('保活已执行', '账号运行状态已同步')
@@ -276,13 +277,15 @@ async function handleMachineSelected() {
 function askConfirmation(key: ConfirmKey) {
   menuOpen.value = false
   const map: Record<ConfirmKey, { title: string; message: string; label: string }> = {
+    enableBoot: { title: '允许自动开机？', message: '守护开启时，云端确认该桌面已关机就会尝试开机，可能产生费用。通过其他客户端关机也可能被唤醒。平台内手动关机会取消此设置。', label: '允许自动开机' },
+    disableBoot: { title: '关闭自动开机？', message: '不会关闭当前桌面。下次关机后需手动开机。', label: '关闭自动开机' },
     disable: { title: '停用账号守护', message: '停用后，调度器将不再为该账号执行自动保活，并会断开当前桌面会话。可随时重新开启。', label: '停用守护' },
     delete: { title: '删除云账号', message: '删除会停止桌面会话、注销协议运行环境并移除本地运行目录。该操作不可撤销，账号需重新接入才能恢复。', label: '确认删除' },
-    shutdown: { title: '确认关闭云桌面', message: '关机请求将直接发送到当前云桌面实例，正在运行的任务可能中断。请确认桌面内没有未保存的工作。', label: '确认关机' },
+    shutdown: { title: '确认关闭云桌面', message: '关机请求将直接发送到当前云桌面实例，正在运行的任务可能中断。请先保存工作。提交关机时会关闭该桌面的自动开机设置。', label: '确认关机' },
     restart: { title: '确认重启云桌面', message: '重启会中断当前桌面会话与运行中的任务，随后由云端重新启动实例。', label: '确认重启' },
     reload: { title: '确认系统重装', message: '系统重装会重建云桌面系统环境，本机数据可能被清除且无法撤销。请确认已完成必要备份。', label: '确认重装' }
   }
-  pendingConfirm.value = { key, ...map[key] }
+  pendingConfirm.value = { key, machine: account.value?.machine_id, ...map[key] }
 }
 
 async function executeConfirmed() {
@@ -297,7 +300,13 @@ async function executeConfirmed() {
       await router.replace('/accounts')
       return
     }
-    if (key === 'disable') {
+    if (key === 'enableBoot' || key === 'disableBoot') {
+      const updated = await request<CloudAccount>(`/api/accounts/${account.value.id}/auto-power-on`, {
+        method: 'POST', body: { machine_id: pendingConfirm.value.machine, enabled: key === 'enableBoot' }
+      })
+      if (detail.value) detail.value.account = updated
+      toast.success(updated.auto_power_on ? '已开启自动开机' : '已关闭自动开机', updated.enabled ? '' : '守护停用期间不会自动开机')
+    } else if (key === 'disable') {
       const updated = await request<CloudAccount>(`/api/accounts/${account.value.id}/enable`, { method: 'POST', body: { enabled: false } })
       if (detail.value) detail.value.account = updated
       toast.success('守护已停用')
@@ -309,6 +318,10 @@ async function executeConfirmed() {
     pendingConfirm.value = null
   } catch (error: unknown) {
     toast.error('操作未完成', error instanceof Error ? error.message : '请稍后重试')
+    if (key === 'shutdown' || key === 'enableBoot' || key === 'disableBoot') {
+      pendingConfirm.value = null
+      await load(false)
+    }
   } finally {
     confirmBusy.value = false
   }
@@ -345,7 +358,8 @@ async function runOperation(operation: OperationKey) {
   setBusy(`operate:${operation}`)
   try {
     await request<unknown>(`/api/accounts/${account.value.id}/operate`, { method: 'POST', body: { operate: operation } })
-    toast.success('设备操作已执行', operationLabel(operation))
+    if (operation === 'available') toast.info('已请求开机', '请等待云端确认桌面就绪。')
+    else toast.success('设备操作已执行', operationLabel(operation))
     await refreshAll(false)
   } catch (error: unknown) {
     toast.error(`${operationLabel(operation)}未完成`, error instanceof Error ? error.message : '请稍后重试')
@@ -463,7 +477,7 @@ usePoll(() => {
       <div v-else-if="loginPaused(account.status) || account.last_error" class="account-error-note" role="status">
         <AppIcon name="alert" :size="16" />
         <div>
-          <strong>{{ loginPaused(account.status) ? '登录待确认，暂时无法查询电源状态' : '最近一次运行未完成' }}</strong>
+          <strong>{{ loginPaused(account.status) ? '登录待确认，暂时无法查询电源状态' : account.status.startsWith('power') ? statusMeta(account.status).label : '最近一次运行未完成' }}</strong>
           <p v-if="account.last_error">{{ safeText(account.last_error) }}</p>
           <p v-if="loginPaused(account.status) && account.enabled">登录中断不代表已关机。完成登录验证后，守护会自动继续。</p>
           <p v-if="desktop?.last_close_at">最近一次断开：{{ formatDate(desktop.last_close_at * 1000) }} · {{ closeKind(desktop.last_close_kind) }} · 此前心跳 {{ desktop.last_close_heartbeats }} 次</p>
@@ -516,6 +530,13 @@ usePoll(() => {
               <div><span>桌面标识</span><strong class="mono">{{ hasMachine ? maskIdentifier(account.machine_id) : '—' }}</strong></div>
               <div><span>最近同步</span><strong>{{ relativeTime(account.last_ok_at) }}</strong></div>
             </div>
+            <div v-if="hasMachine && !account.resource_pool_uid" class="boot-policy">
+              <div><strong>自动开机</strong><small>{{ !account.auto_power_on ? '关闭 · 关机后需手动开机' : account.enabled ? '已开启 · 确认关机后尝试一次' : '守护已停用 · 暂不执行' }}</small></div>
+              <button type="button" class="btn btn--secondary btn--sm" :disabled="Boolean(actionBusy) || confirmBusy"
+                @click="askConfirmation(account.auto_power_on ? 'disableBoot' : 'enableBoot')">
+                {{ account.auto_power_on ? '关闭自动开机' : '开启自动开机' }}
+              </button>
+            </div>
             <button class="btn btn--secondary target-button" type="button" :disabled="machineLoading || Boolean(actionBusy)" @click="discoverMachines">
               <span v-if="machineLoading" class="spinner spinner--dark" /><AppIcon v-else name="search" :size="15" />{{ hasMachine ? '重新发现并更换' : '发现云桌面' }}
             </button>
@@ -525,7 +546,7 @@ usePoll(() => {
         <section class="surface section-card operations-section">
           <header class="section-card__head"><div><p class="eyebrow">DEVICE OPERATIONS</p><h2>设备操作</h2></div><span class="section-meta">{{ hasMachine ? '真实下发到当前云桌面' : '选择云桌面后可用' }}</span></header>
           <div class="operation-grid">
-            <button v-for="operation in operations" :key="operation.key" class="operation-button" :class="{ 'operation-button--danger': operation.danger }" type="button" :disabled="!hasMachine || account.status === 'ticket_pending' || Boolean(actionBusy)" @click="runOperation(operation.key)">
+            <button v-for="operation in operations" :key="operation.key" class="operation-button" :class="{ 'operation-button--danger': operation.danger }" type="button" :disabled="!hasMachine || loginPaused(account.status) || account.status === 'ticket_pending' || (operation.key === 'available' && account.status === 'power_starting') || Boolean(actionBusy)" @click="runOperation(operation.key)">
               <span class="operation-button__icon"><span v-if="actionBusy === `operate:${operation.key}`" class="spinner" /><AppIcon v-else :name="operation.icon" :size="17" /></span>
               <span><strong>{{ operation.label }}</strong><small>{{ operation.description }}</small></span>
             </button>
@@ -734,7 +755,7 @@ usePoll(() => {
       :message="pendingConfirm?.message || ''"
       :confirm-label="pendingConfirm?.label || '确认'"
       :busy="confirmBusy"
-      :tone="pendingConfirm?.key === 'disable' ? 'primary' : 'danger'"
+      :tone="['disable', 'enableBoot', 'disableBoot'].includes(pendingConfirm?.key || '') ? 'primary' : 'danger'"
       @close="!confirmBusy && (pendingConfirm = null)"
       @confirm="executeConfirmed"
     />
@@ -813,6 +834,8 @@ usePoll(() => {
 .target-details div:nth-child(2) { padding-left: 13px; }
 .target-details span { color: var(--muted); font-size: 8.5px; }
 .target-details strong { font-size: 9.5px; font-weight: 620; }
+.boot-policy { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 10px; margin: 15px 20px 0; font-size: 12px; }
+.boot-policy small { display: block; color: var(--muted); margin-top: 4px; line-height: 1.5; }
 .target-button { width: calc(100% - 40px); margin: 15px 20px 20px; }
 .operation-grid { display: grid; grid-template-columns: repeat(4, 1fr); gap: 1px; background: var(--line); }
 .operation-button { display: flex; align-items: flex-start; gap: 10px; min-height: 73px; padding: 15px 16px; border: 0; background: var(--surface); color: var(--ink); text-align: left; transition: background .15s ease; }

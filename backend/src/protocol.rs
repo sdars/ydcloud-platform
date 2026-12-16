@@ -351,6 +351,10 @@ impl ProtocolBridge {
             "log_dir": self.log_root.join(day).join(&account.id),
             "settings": {
                 "mode": account.mode, "interval_seconds": account.interval_seconds,
+                // Send the current grant only on enabled ticks, never via cached runtime config.
+                "auto_power_on": command == "keepalive-tick" && account.enabled && account.auto_power_on
+                    && !account.awaiting_login() && account.machine_id.as_deref().is_some_and(|id| !id.trim().is_empty())
+                    && account.resource_pool_uid.as_deref().unwrap_or("").is_empty(),
                 "machine_id": account.machine_id, "machine_name": account.machine_name,
                 "instance_id": account.instance_id, "resource_pool_uid": account.resource_pool_uid
             }

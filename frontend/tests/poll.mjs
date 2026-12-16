@@ -4,7 +4,7 @@ import { usePoll } from '../composables/usePoll.ts'
 import { useFormatters } from '../composables/useFormatters.ts'
 
 const fmt = useFormatters()
-for (const status of ['ticket_pending', 'auth_expired', 'auth_required', 'need_trust', 'need_sms', 'powered_off', 'machine_missing', 'control_error']) {
+for (const status of ['power_unconfirmed', 'ticket_pending', 'auth_expired', 'auth_required', 'need_trust', 'need_sms', 'powered_off', 'machine_missing', 'control_error']) {
   assert.equal(fmt.accountAttention({ status }), true)
   assert.equal(fmt.accountOnline({ status, enabled: true }), false)
   assert.notEqual(fmt.statusMeta(status).label, status)
@@ -26,6 +26,9 @@ assert.match(fmt.exchangeNotice({ enabled: true }), /无需重填密码或验证
 assert.match(fmt.exchangeNotice({ enabled: false }), /守护已停用.*手动发现/)
 assert.doesNotMatch(fmt.exchangeNotice({ enabled: false }), /会.*重试/)
 assert.equal(fmt.actionLabel('recover_login'), '守护恢复登录')
+assert.equal(fmt.actionLabel('auto_power_on'), '自动开机设置')
+assert.equal(fmt.accountOnline({ status: 'power_starting', enabled: true }), false)
+assert.equal(fmt.loginPaused('power_unconfirmed'), false)
 const evidence = fmt.detailRows({ last_close_kind: 'peer_closed', last_close_at: 1797393869 })
 assert.equal(evidence[0].value, '对端关闭 TLS 连接')
 assert.equal(evidence[1].value, fmt.formatDate(1797393869000))

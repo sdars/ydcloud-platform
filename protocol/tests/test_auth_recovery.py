@@ -387,6 +387,122 @@ class AuthBoundaries(unittest.TestCase):
         self.assertEqual(self.paths, [service.GET_DEVICE_INFO_PATH] * 4)
         self.assertEqual(self.state.desktop_fail_streak, 0)
 
+    def set_boot_policy(self, enabled=True, **settings):
+        self.args.settings = {"mode": "persistent", "interval_seconds": 30, "machine_id": "bound",
+                              "instance_id": "one", "resource_pool_uid": None, "auto_power_on": enabled, **settings}
+        return {"machineId": "bound", "instanceId": "one", "resourceStatus": "shutdown",
+                "machineStatus": "shutdown", "resourceStatusCn": "已关机"}
+
+    def test_explicit_off_boots_once_then_waits_and_never_registers_early(self):
+        row = self.set_boot_policy()
+        off = reply({**OK, "body": [{"machineId": "other", "resourceStatus": "available"}, row]})
+        starting = reply({**OK, "body": [{**row, "resourceStatus": "onAvailable"}]})
+        self.state.last_connect_id = "existing"
+        self.transport.post.side_effect = [off, reply(OK), off, starting, off]
+        with patch.object(CloudPcRunner, "connect_once") as connect, patch.object(bridge, "start_desktop_session") as start:
+            with patch.object(bridge.time, "time", return_value=1000):
+                first = self.run_cmd()
+            self.assertFalse(first["ok"])
+            data = first["data"]
+            self.assertEqual((data["action"], data["auto_power_on"], data["retry_after"]), ("power_starting", "accepted", 30))
+            payload = self.transport.post.call_args.args[1]
+            self.assertEqual((payload["machineId"], payload["operate"]), ("bound", "available"))
+            self.assertNotIn("resourcePoolUid", payload)
+            self.reload_login()
+            with patch.object(bridge.time, "time", return_value=1030):
+                self.assertEqual(self.run_cmd()["data"]["auto_power_on"], "waiting")
+                self.args.operate = "available"
+                self.assertFalse(self.run_cmd(bridge.cmd_operate)["ok"])
+                self.assertEqual(self.run_cmd()["data"]["action"], "power_starting")
+            with patch.object(bridge.time, "time", return_value=3700):
+                result = self.run_cmd()["data"]
+                self.assertEqual((result["action"], result["retry_after"]), ("power_unconfirmed", 300))
+            connect.assert_not_called()
+            start.assert_not_called()
+        self.assertEqual(self.paths, [service.GET_DEVICE_INFO_PATH, service.RESOURCE_OPERATE_PATH] + [service.GET_DEVICE_INFO_PATH]*3)
+        self.assertEqual((self.state.last_connect_id, self.state.desktop_fail_streak), ("existing", 0))
+
+    def test_no_power_command_from_ambiguous_denied_transitional_or_unbound_data(self):
+        row = self.set_boot_policy()
+        for body in [[row, row], [{**row, "instanceId": "different"}], [{**row, "machineId": "other"}],
+                     [{**row, "machineStatus": "available"}], [{**row, "resourceStatus": "onShutdown"}],
+                     [{**row, "resourceStatus": "onRestart"}],
+                     [{"machineId": "bound", "instanceId": "one", "status": "shutdown"}],
+                     [{"id": "bound", "instanceId": "one", "resourceStatus": "shutdown"}]]:
+            with self.subTest(body=body):
+                self.transport.post.return_value = reply({**OK, "body": body})
+                self.assertFalse(self.run_cmd()["ok"])
+        for enabled in (False, None, 1, "true"):
+            self.set_boot_policy(enabled)
+            self.transport.post.return_value = reply({**OK, "body": [row]})
+            self.assertEqual(self.run_cmd()["data"]["action"], "powered_off")
+        self.set_boot_policy(resource_pool_uid="shared")
+        self.assertEqual(self.run_cmd()["data"]["action"], "power_unconfirmed")
+        self.set_boot_policy()
+        for problem in ({**OK, "success": False}, {"errorCode": 503}, {"errorCode": 429}, {"errorCode": 403}):
+            self.transport.post.return_value = reply({**problem, "body": [row]})
+            self.assertFalse(self.run_cmd()["ok"])
+        self.assertEqual(set(self.paths), {service.GET_DEVICE_INFO_PATH})
+        self.assertFalse(self.state.power_result)
+
+    def test_unconfirmed_boot_is_consumed_before_io_and_not_replayed_in_either_mode(self):
+        for mode, problem in (("persistent", ReadTimeout("private")), ("periodic", reply({"errorCode": 503})),
+                              ("persistent", reply({"errorCode": 429})), ("periodic", reply({"errorCode": 403}))):
+            with self.subTest(mode=mode, problem=type(problem).__name__):
+                self.transport.reset_mock()
+                self.store.save_state("fixture", SessionState(access_token="sample"))
+                self.reload_login()
+                row = self.set_boot_policy(mode=mode)
+                def send(path, payload):
+                    if path == service.GET_DEVICE_INFO_PATH:
+                        return reply({**OK, "body": [row]})
+                    self.assertEqual(path, service.RESOURCE_OPERATE_PATH)
+                    self.assertEqual(payload["operate"], "available")
+                    self.assertEqual(self.store.load_state("fixture").power_result, "unconfirmed")
+                    if isinstance(problem, Exception):
+                        raise problem
+                    return problem
+                self.transport.post.side_effect = send
+                first = self.run_cmd()
+                self.assertFalse(first["ok"])
+                self.assertNotIn("private", str(first))
+                self.assertIn(first["data"]["action"], {"power_unconfirmed", "auth_required"})
+                self.reload_login()
+                with patch.object(bridge.time, "time", return_value=time.time() + 86400):
+                    self.assertFalse(self.run_cmd()["ok"])
+                self.assertEqual(self.paths.count(service.RESOURCE_OPERATE_PATH), 1)
+                self.assertEqual(self.state.desktop_restart_count, 0)
+
+    def test_only_live_registration_rearms_boot_and_cooldown_limits_flapping(self):
+        row = self.set_boot_policy(mode="periodic")
+        off = reply({**OK, "body": [row]})
+        self.transport.post.side_effect = [off, reply(OK), reply(OK), off, off, reply(OK)]
+        with patch.object(bridge.time, "time", return_value=1000):
+            self.assertEqual(self.run_cmd()["data"]["auto_power_on"], "accepted")
+        self.state.last_connect_id = "existing"
+        with patch.object(bridge.time, "time", return_value=1060):
+            self.assertTrue(self.run_cmd(desktop=LIVE)["ok"])
+        self.reload_login()
+        with patch.object(bridge.time, "time", return_value=1120):
+            data = self.run_cmd()["data"]
+            self.assertEqual((data["auto_power_on"], data["retry_after"]), ("cooldown", bridge.BOOT_COOLDOWN-120))
+        with patch.object(bridge.time, "time", return_value=1000+bridge.BOOT_COOLDOWN):
+            self.assertEqual(self.run_cmd()["data"]["auto_power_on"], "accepted")
+        self.assertEqual(self.paths.count(service.RESOURCE_OPERATE_PATH), 2)
+
+    def test_manual_boot_latches_automatic_start_and_existing_backoffs_win(self):
+        row = self.set_boot_policy()
+        self.state.desktop_retry_at = time.time() + 300
+        self.assertEqual(self.run_cmd()["data"]["action"], "recovery_backoff")
+        self.transport.post.assert_not_called()
+        self.state.desktop_retry_at = 0
+        self.args.operate = "available"
+        self.transport.post.side_effect = [reply(OK), reply({**OK, "body": [row]})]
+        self.assertTrue(self.run_cmd(bridge.cmd_operate)["ok"])
+        self.reload_login()
+        self.assertEqual(self.run_cmd()["data"]["auto_power_on"], "waiting")
+        self.assertEqual(self.paths, [service.RESOURCE_OPERATE_PATH, service.GET_DEVICE_INFO_PATH])
+
     def test_discovery_cannot_replace_binding_or_use_cached_response(self):
         self.state.last_login_response = {**OK, "body": {"machineId": "cached"}}
         self.transport.post.return_value = reply({**OK, "body": {"machineId": "other"}})

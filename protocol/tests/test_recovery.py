@@ -248,6 +248,10 @@ class ProxyHeartbeatTests(unittest.TestCase):
         import protocol_bridge  # noqa: E402
 
         self.assertFalse(hasattr(protocol_bridge, "_maybe_restart_dataplane"))
+        # The only automated power path may boot, never reboot/shutdown/reload.
+        boot = inspect.getsource(protocol_bridge._auto_boot)
+        self.assertEqual(boot.count("resource_operate("), 1)
+        self.assertIn('resource_operate("available")', boot)
         for func in (
             protocol_bridge._record_desktop_failure,
             protocol_bridge.cmd_keepalive_tick,

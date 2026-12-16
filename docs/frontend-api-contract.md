@@ -131,6 +131,7 @@ the account runtime directory. The UI must require explicit confirmation.
 | POST | `/api/accounts/:id/two-factor` | `{code,password?,mobile?}` | `CloudAccount` |
 | POST | `/api/accounts/:id/discover` | none | `{machines,selected}` |
 | POST | `/api/accounts/:id/select-machine` | `{machine_id,machine_name?,instance_id?,resource_pool_uid?}` | selected machine object |
+| POST | `/api/accounts/:id/auto-power-on` | `{machine_id,enabled:boolean}` | updated `CloudAccount`, HTTP 409 on stale binding or unsupported target |
 | POST | `/api/accounts/:id/operate` | `{operate}` | protocol data |
 | POST | `/api/accounts/:id/connect-now` | none | updated `CloudAccount` |
 | POST | `/api/accounts/:id/enable` | `{enabled:boolean}` | updated `CloudAccount` |
@@ -164,7 +165,7 @@ id, username, display_name, role, status, created_at, updated_at
 ### CloudAccount
 
 ```text
-id, tenant_id, label, username, auth_type, mode, interval_seconds, enabled,
+id, tenant_id, label, username, auth_type, mode, interval_seconds, enabled, auto_power_on,
 machine_id, machine_name, instance_id, resource_pool_uid, status, last_error,
 last_ok_at, last_run_at, connect_id, has_password, created_at, updated_at
 ```
@@ -202,14 +203,20 @@ Account state values seen in backend/bridge code include:
 `created`, `logged_in`, `need_trust`, `trusted_no_token`, `need_sms`,
 `login_failed`, `ready`, `enabled`, `disabled`, `online`, `connected`,
 `periodic_ok`, `heartbeat_ok`, `ok`, `error`, `auth_expired`, `auth_required`,
-`auth_renewed`, `ticket_pending`, `power_starting`, `power_stopping`, `powered_off`, `machine_missing`,
+`auth_renewed`, `ticket_pending`, `power_starting`, `power_stopping`, `power_unconfirmed`, `powered_off`, `machine_missing`,
 `settling`, `control_error`.
 
 `last_close_at` is a Unix timestamp in seconds for the most recent recorded transport
 disconnect, not a power event. `need_trust`, `need_sms`, `auth_required` and login
 failures suspend scheduling until interactive login. `auth_expired` may be recovered
 once with a configured password (`recover_login`). `logged_in` and `auth_renewed`
-do not mean the desktop is online. No power action or SMS is sent by the scheduler.
+do not mean the desktop is online. The scheduler does not send SMS or restart a desktop.
+
+`auto_power_on` defaults to false and is bound to a specific desktop. Only active tenants
+with an enabled account, explicit permission and a confirmed powered-off target can boot.
+Switching targets or manually shutting down cancels permission. A power request is not
+desktop readiness. `connect-now` may return HTTP 202 and `power_starting` during boot;
+`power_unconfirmed` requires checking the target rather than repeating the command.
 
 `password-login`, `sms-login`, `trust-device`, `two-factor` and `connect-now` can
 return HTTP 202 with `ok:true` and a `CloudAccount` whose `status` is `ticket_pending`.
