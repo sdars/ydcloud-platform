@@ -411,7 +411,7 @@ async fn api_create_account(
     if req.auto_login.unwrap_or(false) && auth_type == "password" {
         if let Some(pw) = req.password.clone() {
             match login_password_flow(&state, &account, &pw).await {
-                Ok(a) => account = a,
+                Ok(login) => account = login.account,
                 Err(e) => {
                     let _ = state.db.add_job_log(&user.id, &account.id, "password_login", false, &e, json!({}));
                 }
@@ -423,11 +423,34 @@ async fn api_create_account(
     ok(account).into_response()
 }
 
+// A verified login can finish before the provider makes an access token
+// available. Only the bridge may attest to this state. Never infer it from
+// a cached ticket, a generic error or an unfinished verification challenge.
+fn pending_exchange_delay(result: &BridgeResult) -> Option<i64> {
+    let data = &result.data;
+    if result.ok || data["action"] != "ticket_pending" || data["has_ticket"] != true
+        || data["has_token"] != false || data["need_sms"] != false || data["need_trust"] != false
+        || data["password_recovery"] != false || data["needs_login"] == true || data["control_ok"] != false
+        || !matches!(data["ticket_result"].as_str(), Some("rate_limited" | "provider_error" | "unconfirmed" | "backoff")) {
+        return None;
+    }
+    data["retry_after"].as_i64().filter(|delay| *delay > 0)
+}
+
+struct LoginOutcome {
+    account: CloudAccount,
+    retry_after: Option<i64>,
+}
+
 fn login_status(result: &BridgeResult, action: &str) -> &'static str {
     if result.data["need_trust"] == true {
         "need_trust"
     } else if result.data["need_sms"] == true {
         "need_sms"
+    } else if pending_exchange_delay(result).is_some() {
+        "ticket_pending"
+    } else if matches!(result.data["action"].as_str(), Some("auth_required" | "ticket_pending")) {
+        "auth_required"
     } else if result.ok && result.data["has_token"] == true {
         "logged_in"
     } else {
@@ -446,7 +469,8 @@ fn wake_account(state: &AppState, schedule: &mut HashMap<String, NextRun>, id: &
 
 fn password_recovery_requested(account: &CloudAccount, res: &BridgeResult) -> bool {
     account.enabled && account.has_password && account.auth_type == "password"
-        && !account.awaiting_login() && !res.ok && res.data["action"] == "auth_required"
+        && !account.login_incomplete()
+        && !res.ok && res.data["action"] == "auth_required"
         && res.data["need_sms"] != true && res.data["need_trust"] != true
         && (res.data["needs_login"] == true || (res.data["password_recovery"] == true
             && account.machine_id.as_deref().is_some_and(|id| !id.is_empty())))
@@ -459,13 +483,15 @@ fn sync_discovery(state: &AppState, account: &CloudAccount, result: &BridgeResul
     let select = result.ok && machine.is_some() && (bound.is_none() || bound == machine);
     let denied = !result.ok && result.data["action"] == "auth_required";
     let renewed = !result.ok && result.data["action"] == "auth_renewed";
-    if account.awaiting_login() || (!select && !denied && !renewed) {
+    let confirmed_without_target = result.ok && account.status == "ticket_pending" && !select;
+    if account.awaiting_login() || (!select && !denied && !renewed && !confirmed_without_target) {
         return Ok(account.clone());
     }
     let status = if denied && password_recovery_requested(account, result) { Some("auth_expired") }
         else if denied { Some("auth_required") }
         else if renewed { Some("auth_renewed") }
-        else if bound.is_none() || matches!(account.status.as_str(), "logged_in" | "machine_missing") { Some("ready") }
+        else if confirmed_without_target { Some("machine_missing") }
+        else if bound.is_none() || matches!(account.status.as_str(), "logged_in" | "ticket_pending" | "machine_missing") { Some("ready") }
         else { None };
     state.db.update_cloud_account(
         &account.id, None, None, None, None, None,
@@ -479,9 +505,10 @@ fn sync_discovery(state: &AppState, account: &CloudAccount, result: &BridgeResul
 
 async fn finish_login(
     state: &AppState, account: &CloudAccount, action: &str, res: BridgeResult,
-) -> Result<CloudAccount, String> {
+) -> Result<LoginOutcome, String> {
     let status = login_status(&res, action);
     let success = status == "logged_in";
+    let retry_after = pending_exchange_delay(&res);
     let now = Utc::now().to_rfc3339();
     // A one-off override must not replace the configured password.
     let updated = state.db.update_cloud_account(
@@ -495,13 +522,14 @@ async fn finish_login(
     if success && updated.machine_id.as_deref().unwrap_or("").is_empty() {
         let runtime = state.db.account_runtime_dir(&account.id);
         if let Ok(discovery) = state.bridge.discover(&runtime, &account.id, true).await {
-            return sync_discovery(state, &updated, &discovery).map_err(|e| e.to_string());
+            let account = sync_discovery(state, &updated, &discovery).map_err(|e| e.to_string())?;
+            return Ok(LoginOutcome { account, retry_after: None });
         }
     }
-    Ok(updated)
+    Ok(LoginOutcome { account: updated, retry_after })
 }
 
-async fn login_password_flow(state: &AppState, account: &CloudAccount, password: &str) -> Result<CloudAccount, String> {
+async fn login_password_flow(state: &AppState, account: &CloudAccount, password: &str) -> Result<LoginOutcome, String> {
     ensure_runtime_initialized(state, account).await?;
     let runtime = state.db.account_runtime_dir(&account.id);
     let res = state.bridge.password_login_direct(&runtime, &account.id, password).await
@@ -510,9 +538,18 @@ async fn login_password_flow(state: &AppState, account: &CloudAccount, password:
 }
 
 fn login_reply(state: &AppState, schedule: &mut HashMap<String, NextRun>,
-               result: Result<CloudAccount, String>, password_flow: bool) -> Response {
+               result: Result<LoginOutcome, String>, password_flow: bool) -> Response {
     match result {
-        Ok(a) => {
+        Ok(LoginOutcome { account: a, retry_after }) => {
+            if let Some(delay) = retry_after {
+                if a.enabled {
+                    schedule.insert(a.id.clone(), next_run(a.interval_seconds, 0, Some(delay)));
+                    state.wake_scheduler.notify_one();
+                } else {
+                    schedule.remove(&a.id);
+                }
+                return (StatusCode::ACCEPTED, ok(a)).into_response();
+            }
             wake_account(state, schedule, &a.id);
             if a.awaiting_login() && !password_flow {
                 return err(StatusCode::BAD_GATEWAY, a.last_error.as_deref().unwrap_or("请完成账号验证"));
@@ -588,7 +625,7 @@ async fn api_update_account(
         req.machine_name.as_deref(),
         req.instance_id.as_deref(),
         req.resource_pool_uid.as_deref(),
-        (req.enabled == Some(false) && !account.awaiting_login()).then_some("disabled"),
+        (req.enabled == Some(false) && !account.login_incomplete()).then_some("disabled"),
         None,
         None,
         None,
@@ -888,7 +925,7 @@ async fn api_select_machine(
     if let Err(e) = ensure_account_access(&user, &account) {
         return e;
     }
-    if req.machine_id.trim().is_empty() || account.awaiting_login() {
+    if req.machine_id.trim().is_empty() || account.login_incomplete() {
         return err(StatusCode::BAD_REQUEST, "请先登录并选择有效的云桌面");
     }
     if let Err(message) = check_switch(&state, &account, &req.machine_id) {
@@ -944,6 +981,9 @@ async fn api_operate(
     if let Err(e) = ensure_account_access(&user, &account) {
         return e;
     }
+    if account.status == "ticket_pending" {
+        return err(StatusCode::CONFLICT, "登录尚未完成，请等待守护重试或稍后重新发现云桌面");
+    }
     let runtime = state.db.account_runtime_dir(&id);
     match state.bridge.operate(&runtime, &id, &req.operate).await {
         Ok(res) => {
@@ -985,6 +1025,14 @@ async fn api_connect_now(State(state): State<AppState>, headers: HeaderMap, Path
     state.wake_scheduler.notify_one();
     match result {
         Ok(a) => ok(a).into_response(),
+        Err(e) if !e.paused && e.retry_after.is_some() => {
+            // The schedule lock is still held: read the result of this tick,
+            // not a later login. Other desktop backoffs remain failures.
+            match state.db.get_cloud_account(&id) {
+                Ok(Some(a)) if a.status == "ticket_pending" => (StatusCode::ACCEPTED, ok(a)).into_response(),
+                _ => err(StatusCode::BAD_GATEWAY, e.message),
+            }
+        }
         Err(e) => err(StatusCode::BAD_GATEWAY, e.message),
     }
 }
@@ -1023,8 +1071,8 @@ async fn api_enable(
     match state.db.update_cloud_account(
         &id,
         None, None, None, Some(enabled), None, None, None, None, None,
-        (enabled != account.enabled && !account.awaiting_login()).then_some(if enabled { "enabled" } else { "disabled" }),
-        (enabled != account.enabled && !account.awaiting_login()).then_some(None),
+        (enabled != account.enabled && !account.login_incomplete()).then_some(if enabled { "enabled" } else { "disabled" }),
+        (enabled != account.enabled && !account.login_incomplete()).then_some(None),
         None, None, (!enabled).then_some(None),
     ) {
         Ok(a) => {
@@ -1116,12 +1164,13 @@ impl From<String> for KeepaliveFailure {
 fn tick_status(res: &BridgeResult) -> &'static str {
     let action = res.data["action"].as_str().unwrap_or("");
     match (res.ok, action) {
+        (false, "ticket_pending") if pending_exchange_delay(res).is_some() => "ticket_pending",
+        (_, "ticket_pending" | "auth_required") => "auth_required",
         (true, _) if res.data["control_ok"] == false => "control_error",
         (true, "heartbeat" | "connect_hold") => "online",
         (true, "connect") => "connected",
         (true, "connect_disconnect") => "periodic_ok",
         (true, _) => "ok",
-        (false, "auth_required") => "auth_required",
         (false, "auth_renewed") => "auth_renewed",
         (false, "powered_off") => "powered_off",
         (false, "power_starting") => "power_starting",
@@ -1151,11 +1200,11 @@ async fn run_keepalive_once(
                 .unwrap_or_else(|_| BridgeResult {
                     ok: false, data: json!({}), message: "登录结果未确认，请在控制台手动登录".into(),
                 });
-            let updated = finish_login(state, account, "recover_login", login).await?;
-            if updated.awaiting_login() {
+            let LoginOutcome { account: updated, retry_after } = finish_login(state, account, "recover_login", login).await?;
+            if updated.awaiting_login() || retry_after.is_some() {
                 return Err(KeepaliveFailure {
+                    paused: updated.awaiting_login(), retry_after,
                     message: updated.last_error.unwrap_or(updated.status),
-                    paused: true, retry_after: None,
                 });
             }
             return Ok(updated); // confirm desktop on the next scheduled tick
@@ -1167,6 +1216,7 @@ async fn run_keepalive_once(
         .and_then(|v| v.as_str())
         .map(|s| s.to_string());
     let status = tick_status(&res);
+    let ok = res.ok && status != "auth_required";
     let reason = res
         .data
         .pointer("/desktop_start/reason")
@@ -1178,10 +1228,10 @@ async fn run_keepalive_once(
         })
         .map(str::trim)
         .filter(|v| !v.is_empty());
-    let display_message = if res.ok && status == "control_error" {
+    let display_message = if ok && status == "control_error" {
         res.data["warning"].as_str().or_else(|| res.data["control_message"].as_str())
             .filter(|s| !s.is_empty()).unwrap_or("桌面已连接，但状态上报异常").to_string()
-    } else if res.ok {
+    } else if ok {
         res.message.clone()
     } else if res.message == "desktop session not ready" {
         match reason {
@@ -1194,11 +1244,9 @@ async fn run_keepalive_once(
     // The protocol bridge persists a recovery deadline and returns a precise
     // retry hint.  Honour it so a guest data-plane outage cannot cause a
     // machineConnect/TLS churn every three seconds while waiting for a reboot.
-    let retry_after = res
-        .data
-        .get("retry_after")
-        .and_then(|v| v.as_i64())
-        .map(|v| v.clamp(3, 3600));
+    let retry_after = pending_exchange_delay(&res).or_else(|| {
+        res.data["retry_after"].as_i64().map(|v| v.clamp(3, 3600))
+    });
     let now = Utc::now().to_rfc3339();
     let updated = state
         .db
@@ -1206,8 +1254,8 @@ async fn run_keepalive_once(
             &account.id,
             None, None, None, None, None, None, None, None, None,
             Some(status),
-            Some((!res.ok || status == "control_error").then_some(display_message.as_str())),
-            (res.ok && status != "control_error").then_some(Some(now.as_str())),
+            Some((!ok || status == "control_error").then_some(display_message.as_str())),
+            (ok && status != "control_error").then_some(Some(now.as_str())),
             Some(Some(now.as_str())),
             res.data.get("connect_id").map(|_| connect_id.as_deref()),
         )
@@ -1216,11 +1264,11 @@ async fn run_keepalive_once(
         &account.tenant_id,
         &account.id,
         "keepalive",
-        res.ok,
+        ok,
         if display_message.is_empty() { status } else { &display_message },
         res.data,
     );
-    if res.ok {
+    if ok {
         Ok(updated)
     } else {
         Err(KeepaliveFailure {

@@ -124,6 +124,7 @@ export interface ProtocolDesktopStatus {
 export interface ProtocolState {
   has_token?: boolean
   auth_required?: boolean
+  ticket_retry_at?: number
   has_ticket?: boolean
   mobile?: string | null
   server_login_uid?: string | null

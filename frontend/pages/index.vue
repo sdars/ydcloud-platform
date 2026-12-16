@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import type { DashboardPayload, JobLog } from '~/types/api'
+import type { CloudAccount, DashboardPayload, JobLog } from '~/types/api'
 
 definePageMeta({ title: '运营总览' })
 useHead({ title: '运营总览' })
@@ -7,7 +7,7 @@ useHead({ title: '运营总览' })
 const { request } = useApi()
 const auth = useAuth()
 const toast = useToast()
-const { formatDate, relativeTime, statusMeta, accountAttention, maskIdentity, actionLabel, logSummary, safeText, safeDisplay } = useFormatters()
+const { formatDate, relativeTime, statusMeta, accountAttention, exchangeNotice, maskIdentity, actionLabel, logSummary, safeText, safeDisplay } = useFormatters()
 
 const dashboard = ref<DashboardPayload | null>(null)
 const loading = ref(true)
@@ -74,8 +74,9 @@ async function manualRefresh() {
   if (!errorMessage.value) toast.success('数据已同步')
 }
 
-function handleAccountSaved() {
-  toast.success('云账号已接入', '正在同步最新运行状态')
+function handleAccountSaved(account: CloudAccount) {
+  if (account.status === 'ticket_pending') toast.info(statusMeta(account.status).label, exchangeNotice(account))
+  else toast.success('云账号已接入', '正在同步最新运行状态')
   void load(false)
 }
 
@@ -166,7 +167,7 @@ usePoll(() => load(false), 20_000)
           <div v-if="attentionAccounts.length" class="attention-list">
             <NuxtLink v-for="account in attentionAccounts.slice(0, 4)" :key="account.id" :to="`/accounts/${account.id}`" class="attention-item">
               <span class="attention-item__top"><strong>{{ safeDisplay(account.label) }}</strong><StatusBadge :status="account.status" /></span>
-              <p>{{ safeText(account.last_error) || '该账号需要完成验证或重新建立会话。' }}</p>
+              <p>{{ account.status === 'ticket_pending' ? exchangeNotice(account) : safeText(account.last_error) || '该账号需要完成验证或重新建立会话。' }}</p>
               <span class="attention-item__foot">{{ relativeTime(account.last_run_at) }}<AppIcon name="arrow-up-right" :size="13" /></span>
             </NuxtLink>
             <NuxtLink v-if="attentionAccounts.length > 4" to="/accounts?filter=attention" class="attention-more">查看其余 {{ attentionAccounts.length - 4 }} 个待处理账号<AppIcon name="arrow-right" :size="13" /></NuxtLink>

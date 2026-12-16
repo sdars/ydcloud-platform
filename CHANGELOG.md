@@ -1,5 +1,11 @@
 # Changelog
 
+## v1.0.6 — 2026-12-16
+
+- Preserve the ticket exchange deadline when verification succeeds but the first access-token request is throttled, unavailable or times out. Retry only the exchange on the existing schedule.
+- Return `202` and show `ticket_pending` instead of reporting a completed login or prompting for another code. Disabled accounts do not schedule work.
+- Keep refusals and verification challenges paused. Never register a missing target, repeat an interrupted operation or treat a pending login as desktop readiness.
+
 ## v1.0.5 — 2026-12-16
 
 - Separate provider rejection, invalid token, invalid ticket, verification challenge and temporary exchange errors in account diagnostics. Do not infer a ticket lifetime from a successful heartbeat.

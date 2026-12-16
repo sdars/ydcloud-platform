@@ -99,6 +99,7 @@ class WorkerTests(unittest.TestCase):
 
     def _registered(self):
         self.account.mode = "persistent"
+        self.account.machine_id = "machine"
         self.store.save_account(self.account)
         self.store.save_state("sample", SessionState(
             access_token="sample", last_connect_id="confirmed", client_connect_id="local"
@@ -159,6 +160,8 @@ class WorkerTests(unittest.TestCase):
         self.assertEqual(state.desktop_fail_streak, 1)
         self.assertEqual(state.last_connect_id, "confirmed")
         with patch.object(bridge, "public_desktop_status", return_value=dead), patch.object(
+            bridge.CloudPcProtocolClient, "get_device_info", return_value={"code": 200, "body": {"machineId": "machine"}}
+        ), patch.object(
             bridge, "_release_control_session", return_value=({"code": 200}, 200)
         ) as release, patch.object(CloudPcRunner, "connect_once", side_effect=TimeoutError) as connect:
             deferred = self.run_request("keepalive-tick")

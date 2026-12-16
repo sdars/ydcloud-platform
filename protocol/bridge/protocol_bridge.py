@@ -241,7 +241,7 @@ def _auth_rejected(client, cause: AuthenticationRequired) -> tuple[str, str]:
         else:
             state.auth_refresh_pending = True
             return "auth_renewed", "登录凭据已更新，等待下次状态确认"
-    elif state.auth_refresh_pending:
+    elif state.auth_refresh_pending and client.ticket_result in {"", "renewed"}:
         client.ticket_result = "unconfirmed_rejected"
     elif not client.ticket_result:
         client.ticket_result = "missing_ticket" if eligible and not state.access_ticket else "skipped"
@@ -466,28 +466,58 @@ def cmd_init_account(args: argparse.Namespace) -> None:
     out(True, {"account": account.__dict__, "device": device.to_json()})
 
 
+TRANSIENT_EXCHANGE = {"rate_limited", "provider_error", "unconfirmed"}
+
+
+def _waiting_for_exchange(state: SessionState) -> bool:
+    """Only a newly issued ticket awaiting its first token; never a challenge."""
+    return bool(state.auth_refresh_pending and not state.auth_required and state.access_ticket
+                and not state.access_token and state.ticket_retry_at > 0)
+
+
+def _deferred_exchange(client, *, wait: int = 0) -> bool:
+    state = client.state
+    if not _waiting_for_exchange(state) or client.ticket_result not in TRANSIENT_EXCHANGE | {"backoff"}:
+        return False
+    # An elapsed deadline is still a scheduled retry, never an in-place replay.
+    delay = max(1, wait, math.ceil(state.ticket_retry_at - time.time()))
+    out(False, {"action": "ticket_pending", "ticket_result": client.ticket_result,
+                "retry_after": delay, "has_ticket": True, "has_token": False,
+                "need_sms": False, "need_trust": False, "password_recovery": False,
+                "control_ok": False, "connect_id": state.last_connect_id},
+        "云端已签发登录票据，暂未取得访问凭据。无需重复登录或填写验证码。")
+    return True
+
+
 def _complete_login(store, client, args, result, *, automated=False) -> None:
     state = client.state
     state.password_recovery_allowed = False
     state.auth_refresh_pending = False
     message = str(redact(result.message))[:200]
     ok = False
-    if result.ok:
+    accepted = result.ok and not (result.need_trust or result.need_sms)
+    issued_ticket = bool(accepted and state.access_ticket and not state.access_token)
+    if accepted:
         try:
             client.require_session()
         except AuthenticationRequired as exc:
             message = str(exc)
             if exc.reason in {"trust", "sms"}:
                 message = "换票时云端要求重新验证，请手动登录"
-        except ProtocolError:
-            message = "换票暂不可用，请稍后手动登录"
-        except (RequestException, TimeoutError, ConnectionError):
-            message = "登录凭据换取暂不可用，请稍后重试"
+        except (ProtocolError, RequestException, TimeoutError, ConnectionError):
+            message = "登录凭据换取暂不可用，请稍后手动确认"
         else:
-            ok = True
-            # Do not try another login until the new credentials are confirmed.
-            state.auth_refresh_pending = True
-    state.auth_required = not ok
+            ok = bool(state.access_token)
+    # The initial authentication and issuance of an access token are separate
+    # operations. Preserve the existing deadline only for an accepted login
+    # with an actual ticket and a temporary failure in the second operation.
+    pending = bool(issued_ticket and not ok and state.access_ticket and not state.access_token
+                   and state.ticket_retry_at > 0 and client.ticket_result in TRANSIENT_EXCHANGE)
+    state.auth_refresh_pending = ok or pending
+    state.auth_required = not (ok or pending)
+    store.save_state(args.account_id, state)
+    if pending and _deferred_exchange(client):
+        return
     if not ok and not (result.need_trust or result.need_sms):
         message = message if message and message not in {"OK", "成功", "success"} else "未获取新的登录凭据"
     if result.need_trust:
@@ -496,15 +526,25 @@ def _complete_login(store, client, args, result, *, automated=False) -> None:
         message = "云端要求短信验证，请在控制台完成验证"
     elif not ok and automated and not client.ticket_result:
         message = "自动登录未完成，请在控制台检查账号并手动登录"
-    store.save_state(args.account_id, state)
     out(ok, {"need_sms": result.need_sms, "need_trust": result.need_trust,
+             **({"action": "auth_required"} if issued_ticket and not ok else {}),
              **_ticket_evidence(client),
              "has_token": ok, "has_ticket": bool(ok and state.access_ticket)},
         "登录成功" if ok else message or "未完成登录验证")
 
 
+def _already_waiting(client, *, wait: int = 0) -> bool:
+    """A duplicate submission or an early wake must not reset a verified login."""
+    if not _waiting_for_exchange(client.state) or (not wait and client.state.ticket_retry_at <= time.time()):
+        return False
+    client.ticket_result = "backoff"
+    return _deferred_exchange(client, wait=wait)
+
+
 def cmd_password_login(args: argparse.Namespace) -> None:
     store, client, *_ = build_client(args)
+    if _already_waiting(client):
+        return
     if not args.password:
         out(False, message="缺少密码")
         return
@@ -539,22 +579,30 @@ def cmd_recover_login(args: argparse.Namespace) -> None:
 
 def cmd_send_sms(args: argparse.Namespace) -> None:
     _, client, *_ = build_client(args)
+    if args.code_type in {"login", "trust", "twoFactorAuth"} and _already_waiting(client):
+        return
     resp = client.send_sms(args.code_type, args.mobile)
     out(is_ok(resp), {}, str(redact(response_message(resp)))[:200])
 
 
 def cmd_sms_login(args: argparse.Namespace) -> None:
     store, client, *_ = build_client(args)
+    if _already_waiting(client):
+        return
     _complete_login(store, client, args, client.sms_login(args.code, args.mobile))
 
 
 def cmd_trust_device(args: argparse.Namespace) -> None:
     store, client, *_ = build_client(args)
+    if _already_waiting(client):
+        return
     _complete_login(store, client, args, client.trust_device(args.code, args.mobile))
 
 
 def cmd_two_factor(args: argparse.Namespace) -> None:
     store, client, *_ = build_client(args)
+    if _already_waiting(client):
+        return
     _complete_login(store, client, args, client.verify_two_factor_sms(args.code, args.password, args.mobile))
 
 
@@ -643,6 +691,7 @@ def cmd_status(args: argparse.Namespace) -> None:
         "state": {
             "has_token": bool(state.access_token and not state.auth_required),
             "auth_required": state.auth_required,
+            **({"ticket_retry_at": state.ticket_retry_at} if _waiting_for_exchange(state) else {}),
             "has_ticket": bool(state.access_ticket and not state.auth_required),
             "mobile": state.mobile,
             "server_login_uid": state.server_login_uid,
@@ -812,6 +861,8 @@ def cmd_keepalive_tick(args: argparse.Namespace) -> None:
         # mode is explicitly protected from.
         if not live_before and retry_at > now:
             retry_after = max(1, min(3600, math.ceil(retry_at - now)))
+            if _already_waiting(client, wait=retry_after):
+                return
             out(False, {
                 "mode": mode,
                 "action": "recovery_backoff",
@@ -827,6 +878,8 @@ def cmd_keepalive_tick(args: argparse.Namespace) -> None:
             # Keep the shared worker free during the mandatory guest teardown.
             delay = math.ceil(_reconnect_settle_seconds(_read_reconnect_marker(args.account_id), now))
             if delay > 0:
+                if _already_waiting(client, wait=delay):
+                    return
                 out(False, {"action": "settling", "retry_after": delay, "connect_id": state.last_connect_id,
                             **_close_evidence(args.runtime)},
                     f"上次连接正在释放，{delay} 秒后重试")
@@ -840,6 +893,10 @@ def cmd_keepalive_tick(args: argparse.Namespace) -> None:
             return
 
         _require_session(store, client, args)
+        if not account.machine_id and not (live_before and state.last_connect_id):
+            # The deferred path has no interactive discovery step. Never
+            # register an empty target or select a different desktop on its own.
+            raise DesktopUnavailable("machine_missing", "请先发现并选择云桌面")
         release_info: dict[str, Any] = {}
         if not live_before and account.machine_id:
             # Check authorization before changing any prior registration. Reuse
@@ -966,8 +1023,9 @@ def cmd_keepalive_tick(args: argparse.Namespace) -> None:
     except AuthenticationRequired as exc:
         _auth_failure(store, client, args, exc)
     except DesktopUnavailable as exc:
-        # No registration or power action. No desktop failure was attempted.
-        state.auth_refresh_pending = False
+        # No binding is not evidence that the provider accepted a new token.
+        if device_info is not None:
+            state.auth_refresh_pending = False
         save_all(store, args.account_id, account, device, state)
         out(False, {"mode": mode, "action": exc.action, "connect_id": state.last_connect_id,
                     **_close_evidence(args.runtime),
@@ -975,6 +1033,8 @@ def cmd_keepalive_tick(args: argparse.Namespace) -> None:
     except (ProtocolError, RequestException, TimeoutError, ConnectionError) as exc:
         # A control-plane error does not imply a dead holder or lost registration.
         save_all(store, args.account_id, account, device, state)
+        if _deferred_exchange(client):
+            return
         out(False, {"mode": mode, "action": "control_error", "control_ok": False,
                     **_ticket_evidence(client),
                     "connect_id": state.last_connect_id}, _safe_error(exc))

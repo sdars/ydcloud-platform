@@ -7,9 +7,9 @@ const props = withDefaults(defineProps<{
   mode: 'sms' | 'trust' | 'two-factor'
   boundMobile?: string | null
 }>(), { boundMobile: '' })
-const emit = defineEmits<{ close: []; success: [message: string] }>()
+const emit = defineEmits<{ close: []; changed: [account: CloudAccount]; unconfirmed: [] }>()
 const { request } = useApi()
-const { maskPhone, maskIdentity } = useFormatters()
+const { maskPhone, maskIdentity, statusMeta, exchangeNotice, safeText } = useFormatters()
 const toast = useToast()
 
 const code = ref('')
@@ -84,27 +84,30 @@ async function verify() {
     const body: Record<string, string> = { code: code.value.trim() }
     if (mobile.value.trim()) body.mobile = mobile.value.trim()
     if (props.mode === 'two-factor' && password.value) body.password = password.value
-    await request<unknown>(`/api/accounts/${props.account.id}/${modeMeta.value.endpoint}`, { method: 'POST', body })
-    toast.success('验证已完成', '账号状态已同步')
-    emit('success', modeMeta.value.button)
+    const updated = await request<CloudAccount>(`/api/accounts/${props.account.id}/${modeMeta.value.endpoint}`, { method: 'POST', body })
+    if (updated.status === 'ticket_pending') toast.info(statusMeta(updated.status).label, exchangeNotice(updated))
+    else if (['logged_in', 'ready'].includes(updated.status)) toast.success('验证已完成', '账号状态已同步')
+    else toast.info(statusMeta(updated.status).label, safeText(updated.last_error))
+    emit('changed', updated)
     emit('close')
   } catch (error: unknown) {
-    errorMessage.value = error instanceof Error ? error.message : '验证未完成，请稍后重试'
+    errorMessage.value = error instanceof Error ? error.message : '验证结果待确认'
+    emit('unconfirmed')
   } finally {
     verifying.value = false
   }
 }
 
 watch(() => props.open, (open) => {
+  clearCountdown()
+  code.value = ''
+  mobile.value = ''
+  password.value = ''
   if (open) {
-    code.value = ''
-    mobile.value = ''
-    password.value = ''
     showAdvanced.value = false
     showPassword.value = false
     errorMessage.value = ''
     countdown.value = 0
-    clearCountdown()
   }
 })
 

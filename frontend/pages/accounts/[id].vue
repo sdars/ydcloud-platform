@@ -19,7 +19,7 @@ const auth = useAuth()
 const toast = useToast()
 const {
   formatDate, relativeTime, statusMeta, modeLabel, authTypeLabel, maskIdentity,
-  loginPaused, closeKind, maskIdentifier, maskPhone, formatBytes, channelLabel, desktopStage, actionLabel, logSummary, safeText, safeDisplay
+  loginPaused, exchangeNotice, closeKind, maskIdentifier, maskPhone, formatBytes, channelLabel, desktopStage, actionLabel, logSummary, safeText, safeDisplay
 } = useFormatters()
 
 const accountId = computed(() => String(route.params.id || ''))
@@ -78,10 +78,10 @@ const tenantName = computed(() => {
 })
 const accountStatusTone = computed(() => statusMeta(account.value?.status).tone)
 const recommendedVerify = computed<VerifyMode | 'password' | ''>(() => {
-  if (!account.value) return ''
+  if (!account.value || account.value.status === 'ticket_pending') return ''
   if (account.value.status === 'need_trust') return 'trust'
   if (account.value.status === 'need_sms') return 'two-factor'
-  if (loginPaused(account.value.status) || !protocolState.value?.has_token) return account.value.auth_type === 'sms' ? 'sms' : 'password'
+  if (loginPaused(account.value.status) || (!protocolState.value?.has_token && !protocolState.value?.has_ticket)) return account.value.auth_type === 'sms' ? 'sms' : 'password'
   return ''
 })
 const hasMachine = computed(() => Boolean(account.value?.machine_id))
@@ -188,7 +188,8 @@ async function connectNow() {
   try {
     const updated = await request<CloudAccount>(`/api/accounts/${account.value.id}/connect-now`, { method: 'POST' })
     if (detail.value) detail.value.account = updated
-    if (updated.status === 'control_error') toast.info('状态上报异常', safeText(updated.last_error))
+    if (updated.status === 'ticket_pending') toast.info(statusMeta(updated.status).label, exchangeNotice(updated))
+    else if (updated.status === 'control_error') toast.info('状态上报异常', safeText(updated.last_error))
     else if (['logged_in', 'ready'].includes(updated.status)) toast.info('已登录', '等待下次守护确认桌面连接')
     else toast.success('保活已执行', '账号运行状态已同步')
     await refreshAll(false)
@@ -219,7 +220,9 @@ async function submitPasswordLogin() {
     if (detail.value) detail.value.account = updated
     passwordOpen.value = false
     passwordValue.value = ''
-    if (updated.status === 'need_trust' || updated.status === 'need_sms') {
+    if (updated.status === 'ticket_pending') {
+      toast.info(statusMeta(updated.status).label, exchangeNotice(updated))
+    } else if (updated.status === 'need_trust' || updated.status === 'need_sms') {
       toast.info(statusMeta(updated.status).label, '请手动发送并填写验证码')
       openVerification(updated.status === 'need_trust' ? 'trust' : 'two-factor')
     } else if (['logged_in', 'ready'].includes(updated.status)) {
@@ -259,6 +262,7 @@ async function discoverMachines() {
     await load(false)
   } catch (error: unknown) {
     toast.error('发现云桌面失败', error instanceof Error ? error.message : '请确认账号已登录后重试')
+    await load(false)
   } finally {
     machineLoading.value = false
     clearBusy()
@@ -317,7 +321,9 @@ async function enableAccount() {
   try {
     const updated = await request<CloudAccount>(`/api/accounts/${account.value.id}/enable`, { method: 'POST', body: { enabled: true } })
     if (detail.value) detail.value.account = updated
-    toast.success('守护已开启')
+    if (updated.status === 'ticket_pending') toast.info(statusMeta(updated.status).label, exchangeNotice(updated))
+    else if (loginPaused(updated.status)) toast.info(statusMeta(updated.status).label, '完成登录验证后，守护才会继续。')
+    else toast.success('守护已开启')
   } catch (error: unknown) {
     toast.error('启用失败', error instanceof Error ? error.message : '请稍后重试')
   } finally {
@@ -348,8 +354,20 @@ async function runOperation(operation: OperationKey) {
   }
 }
 
-async function handleVerificationSuccess() {
+async function handleVerificationChange(updated: CloudAccount) {
+  if (detail.value) detail.value.account = updated
   await refreshAll(false)
+}
+
+async function checkVerificationResult() {
+  // A lost response can follow a successful verification. Read status once;
+  // never resend input or report success based on an older login.
+  const before = account.value?.status
+  await load(false)
+  if (account.value && account.value.status !== before &&
+      ['ticket_pending', 'auth_required', 'logged_in', 'ready'].includes(account.value.status)) {
+    verificationOpen.value = false
+  }
 }
 
 function handleAccountSaved() {
@@ -434,7 +452,15 @@ usePoll(() => {
       </section>
 
       <div v-if="errorMessage" class="inline-error" role="status"><AppIcon name="alert" :size="16" /><span>{{ errorMessage }}</span><button type="button" @click="refreshAll(false)">重试</button></div>
-      <div v-if="loginPaused(account.status) || account.last_error" class="account-error-note" role="status">
+      <div v-if="account.status === 'ticket_pending'" class="account-error-note" role="status">
+        <AppIcon name="clock" :size="16" />
+        <div>
+          <strong>待换取访问凭据</strong>
+          <p>{{ exchangeNotice(account) }}</p>
+          <p v-if="protocolState?.ticket_retry_at">最早重试时间：{{ formatDate(protocolState.ticket_retry_at * 1000) }}</p>
+        </div>
+      </div>
+      <div v-else-if="loginPaused(account.status) || account.last_error" class="account-error-note" role="status">
         <AppIcon name="alert" :size="16" />
         <div>
           <strong>{{ loginPaused(account.status) ? '登录待确认，暂时无法查询电源状态' : '最近一次运行未完成' }}</strong>
@@ -455,7 +481,8 @@ usePoll(() => {
           <section class="surface section-card auth-section">
             <header class="section-card__head"><div><p class="eyebrow">AUTHENTICATION</p><h2>登录与验证</h2></div><span class="section-meta">凭据保存：{{ account.has_password ? '已保存' : '未保存' }}</span></header>
             <p class="section-intro">所有验证都会直接调用真实协议接口。根据账号当前状态选择对应方式，完成后状态会自动刷新。</p>
-            <div class="auth-action-grid">
+            <p v-if="account.status === 'ticket_pending'">请等待换票结果，不需要再次验证。</p>
+            <div v-else class="auth-action-grid">
               <button class="auth-action" :class="{ 'auth-action--recommended': recommendedVerify === 'password' }" type="button" @click="openPasswordLogin">
                 <span class="auth-action__icon"><AppIcon name="key" :size="18" /></span>
                 <span class="auth-action__copy"><strong>密码登录<span v-if="recommendedVerify === 'password'" class="recommend-badge">建议</span></strong><small>{{ account.has_password ? '使用已保存密码，也可临时覆盖' : '输入云端账号密码' }}</small></span>
@@ -498,7 +525,7 @@ usePoll(() => {
         <section class="surface section-card operations-section">
           <header class="section-card__head"><div><p class="eyebrow">DEVICE OPERATIONS</p><h2>设备操作</h2></div><span class="section-meta">{{ hasMachine ? '真实下发到当前云桌面' : '选择云桌面后可用' }}</span></header>
           <div class="operation-grid">
-            <button v-for="operation in operations" :key="operation.key" class="operation-button" :class="{ 'operation-button--danger': operation.danger }" type="button" :disabled="!hasMachine || Boolean(actionBusy)" @click="runOperation(operation.key)">
+            <button v-for="operation in operations" :key="operation.key" class="operation-button" :class="{ 'operation-button--danger': operation.danger }" type="button" :disabled="!hasMachine || account.status === 'ticket_pending' || Boolean(actionBusy)" @click="runOperation(operation.key)">
               <span class="operation-button__icon"><span v-if="actionBusy === `operate:${operation.key}`" class="spinner" /><AppIcon v-else :name="operation.icon" :size="17" /></span>
               <span><strong>{{ operation.label }}</strong><small>{{ operation.description }}</small></span>
             </button>
@@ -684,7 +711,8 @@ usePoll(() => {
       :mode="verificationMode"
       :bound-mobile="protocolState?.mobile"
       @close="verificationOpen = false"
-      @success="handleVerificationSuccess"
+      @changed="handleVerificationChange"
+      @unconfirmed="checkVerificationResult"
     />
 
     <MachinePickerModal

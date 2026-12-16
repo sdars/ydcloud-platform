@@ -54,8 +54,12 @@ impl CloudAccount {
         matches!(self.status.as_str(), "auth_required" | "need_trust" | "need_sms" | "login_failed" | "trusted_no_token")
     }
 
+    pub fn login_incomplete(&self) -> bool {
+        self.awaiting_login() || self.status == "ticket_pending"
+    }
+
     fn needs_attention(&self) -> bool {
-        self.awaiting_login() || matches!(self.status.as_str(),
+        self.login_incomplete() || matches!(self.status.as_str(),
             "error" | "auth_expired" | "control_error" | "powered_off" | "power_stopping" | "machine_missing")
     }
 }
@@ -426,7 +430,7 @@ impl Db {
         Ok(conn.query_row(
             "SELECT a.password_enc FROM cloud_accounts a JOIN tenants t ON t.id=a.tenant_id
              WHERE a.id=?1 AND a.enabled=1 AND t.status='active' AND a.auth_type='password'
-               AND a.status NOT IN ('auth_required','need_trust','need_sms','login_failed','trusted_no_token')
+               AND a.status NOT IN ('auth_required','need_trust','need_sms','login_failed','trusted_no_token','ticket_pending')
                AND length(a.password_enc)>0",
             params![id], |row| row.get(0),
         ).optional()?)

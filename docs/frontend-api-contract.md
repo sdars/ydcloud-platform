@@ -126,9 +126,9 @@ the account runtime directory. The UI must require explicit confirmation.
 |---|---|---|---|
 | POST | `/api/accounts/:id/password-login` | `{password?}` | `CloudAccount` |
 | POST | `/api/accounts/:id/send-sms` | `{code_type?,mobile?}` | protocol response data |
-| POST | `/api/accounts/:id/sms-login` | `{code,mobile?}` | `CloudAccount` or protocol data |
-| POST | `/api/accounts/:id/trust-device` | `{code,mobile?}` | protocol response data |
-| POST | `/api/accounts/:id/two-factor` | `{code,password?,mobile?}` | protocol response data |
+| POST | `/api/accounts/:id/sms-login` | `{code,mobile?}` | `CloudAccount` |
+| POST | `/api/accounts/:id/trust-device` | `{code,mobile?}` | `CloudAccount` |
+| POST | `/api/accounts/:id/two-factor` | `{code,password?,mobile?}` | `CloudAccount` |
 | POST | `/api/accounts/:id/discover` | none | `{machines,selected}` |
 | POST | `/api/accounts/:id/select-machine` | `{machine_id,machine_name?,instance_id?,resource_pool_uid?}` | selected machine object |
 | POST | `/api/accounts/:id/operate` | `{operate}` | protocol data |
@@ -180,7 +180,7 @@ id, tenant_id, account_id, action, ok, message, detail, created_at
 `protocol.data` can contain:
 
 ```text
-account, device, state {has_token,has_ticket,auth_required,mobile,server_login_uid,
+account, device, state {has_token,has_ticket,auth_required,ticket_retry_at?,mobile,server_login_uid,
 last_connect_id,client_login_uid}, desktop {connected,auth_stage,step2_code,
 tls,ice_sent,proxy_mode,main_linked,ticket_ok,main_init_seen,agent_logon_sent,
 agent_logon_state,channels_list_seen,auth_complete,display_mode,
@@ -202,7 +202,7 @@ Account state values seen in backend/bridge code include:
 `created`, `logged_in`, `need_trust`, `trusted_no_token`, `need_sms`,
 `login_failed`, `ready`, `enabled`, `disabled`, `online`, `connected`,
 `periodic_ok`, `heartbeat_ok`, `ok`, `error`, `auth_expired`, `auth_required`,
-`auth_renewed`, `power_starting`, `power_stopping`, `powered_off`, `machine_missing`,
+`auth_renewed`, `ticket_pending`, `power_starting`, `power_stopping`, `powered_off`, `machine_missing`,
 `settling`, `control_error`.
 
 `last_close_at` is a Unix timestamp in seconds for the most recent recorded transport
@@ -210,6 +210,16 @@ disconnect, not a power event. `need_trust`, `need_sms`, `auth_required` and log
 failures suspend scheduling until interactive login. `auth_expired` may be recovered
 once with a configured password (`recover_login`). `logged_in` and `auth_renewed`
 do not mean the desktop is online. No power action or SMS is sent by the scheduler.
+
+`password-login`, `sms-login`, `trust-device`, `two-factor` and `connect-now` can
+return HTTP 202 with `ok:true` and a `CloudAccount` whose `status` is `ticket_pending`.
+This means the provider issued a ticket, not that the login or connection succeeded.
+Show the pending state and optional `protocol.data.state.ticket_retry_at` (earliest
+exchange time, Unix seconds). Do not prompt for new credentials, resend verification,
+or poll faster. Enabled accounts use the normal scheduler. Disabled accounts require
+enabling or an explicit discovery after the backoff. Machine actions are unavailable
+while the account is waiting. Creation with `auto_login` returns the same account
+state in its ordinary HTTP 200 response.
 
 The frontend maps these to human-readable Chinese status labels without hiding
 the underlying value in a debug details drawer.

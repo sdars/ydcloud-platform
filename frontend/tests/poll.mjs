@@ -4,7 +4,7 @@ import { usePoll } from '../composables/usePoll.ts'
 import { useFormatters } from '../composables/useFormatters.ts'
 
 const fmt = useFormatters()
-for (const status of ['auth_expired', 'auth_required', 'need_trust', 'need_sms', 'powered_off', 'machine_missing', 'control_error']) {
+for (const status of ['ticket_pending', 'auth_expired', 'auth_required', 'need_trust', 'need_sms', 'powered_off', 'machine_missing', 'control_error']) {
   assert.equal(fmt.accountAttention({ status }), true)
   assert.equal(fmt.accountOnline({ status, enabled: true }), false)
   assert.notEqual(fmt.statusMeta(status).label, status)
@@ -17,10 +17,14 @@ assert.equal(fmt.desktopStage({ connected: false, auth_complete: true, main_link
 for (const status of ['auth_required', 'need_trust', 'need_sms', 'login_failed', 'trusted_no_token']) {
   assert.equal(fmt.loginPaused(status), true)
 }
-for (const status of ['auth_expired', 'auth_renewed', 'logged_in', 'powered_off']) {
+for (const status of ['ticket_pending', 'auth_expired', 'auth_renewed', 'logged_in', 'powered_off']) {
   assert.equal(fmt.loginPaused(status), false)
   assert.equal(fmt.accountOnline({ status, enabled: true }), false)
 }
+assert.equal(fmt.statusMeta('ticket_pending').label, '待换取访问凭据')
+assert.match(fmt.exchangeNotice({ enabled: true }), /无需重填密码或验证码.*重试/)
+assert.match(fmt.exchangeNotice({ enabled: false }), /守护已停用.*手动发现/)
+assert.doesNotMatch(fmt.exchangeNotice({ enabled: false }), /会.*重试/)
 assert.equal(fmt.actionLabel('recover_login'), '守护恢复登录')
 const evidence = fmt.detailRows({ last_close_kind: 'peer_closed', last_close_at: 1797393869 })
 assert.equal(evidence[0].value, '对端关闭 TLS 连接')

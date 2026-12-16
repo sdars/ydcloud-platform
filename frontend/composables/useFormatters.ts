@@ -62,6 +62,7 @@ const STATUS_META: Record<string, StatusMeta> = {
   auth_required: { label: '需重新登录', tone: 'danger' },
   auth_expired: { label: '登录已过期，待恢复', tone: 'warning' },
   auth_renewed: { label: '凭据已更新，待确认', tone: 'info' },
+  ticket_pending: { label: '待换取访问凭据', tone: 'warning' },
   power_starting: { label: '开机中', tone: 'info' },
   power_stopping: { label: '关机中', tone: 'warning' },
   powered_off: { label: '已关机', tone: 'warning' },
@@ -245,8 +246,13 @@ export function useFormatters() {
   }
 
   function accountAttention(account: CloudAccount): boolean {
-    return loginPaused(account.status) || ['error', 'auth_expired', 'control_error', 'powered_off',
+    return loginPaused(account.status) || ['error', 'auth_expired', 'ticket_pending', 'control_error', 'powered_off',
       'power_stopping', 'machine_missing'].includes(account.status)
+  }
+
+  function exchangeNotice(account: Pick<CloudAccount, 'enabled'>): string {
+    const next = account.enabled ? '守护会在等待期结束后重试。' : '守护已停用，请开启守护或稍后手动发现云桌面。'
+    return '云端已签发票据，登录尚未完成。无需重填密码或验证码。' + next
   }
 
   function loginPaused(status?: string): boolean {
@@ -339,6 +345,6 @@ export function useFormatters() {
   return {
     formatDate, relativeTime, statusMeta, actionLabel, channelLabel, modeLabel,
     authTypeLabel, maskPhone, maskIdentity, maskIdentifier, formatBytes, safeText, safeDisplay,
-    accountAttention, accountOnline, loginPaused, closeKind, desktopStage, detailRows, logSummary
+    accountAttention, accountOnline, loginPaused, exchangeNotice, closeKind, desktopStage, detailRows, logSummary
   }
 }

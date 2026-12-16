@@ -244,7 +244,7 @@ async fn denied_account_sleeps_through_scheduler_wakes_until_login() {
     assert_eq!(f.lines("starts").len(), 1); // no SMS child
     let login = bridge_result(true, json!({"has_token": true}));
     let updated = finish_login(s, &paused, "trust_device", login).await.unwrap();
-    assert!(!updated.awaiting_login());
+    assert!(!updated.account.awaiting_login());
     {
         let mut schedule = s.schedule.lock().await;
         wake_account(s, &mut schedule, &a.id);
@@ -347,6 +347,128 @@ async fn expired_login_is_recovered_once_without_replaying_a_tick_or_reporting_o
     assert_eq!(f.lines("requests"), ["keepalive-tick", "recover-login", "keepalive-tick"]);
     let logs = s.db.list_job_logs(None, Some(&a.id), 10).unwrap();
     assert!(!serde_json::to_string(&logs).unwrap().contains("fixture-input"));
+    s.bridge.shutdown().await;
+}
+
+fn pending_exchange() -> Value {
+    json!({"action":"ticket_pending", "control_ok":false, "password_recovery":false,
+           "need_trust":false, "need_sms":false, "has_ticket":true, "has_token":false,
+           "ticket_result":"rate_limited", "retry_after":7200})
+}
+
+#[test]
+fn only_confirmed_issuance_can_request_a_deferred_exchange() {
+    let valid = bridge_result(false, pending_exchange());
+    assert_eq!(pending_exchange_delay(&valid), Some(7200));
+    assert_eq!(login_status(&valid, "sms_login"), "ticket_pending");
+    assert_eq!(tick_status(&valid), "ticket_pending");
+    for (key, bad) in [("has_ticket", json!(false)), ("has_token", json!(true)),
+                       ("need_sms", json!(true)), ("need_trust", json!(true)),
+                       ("needs_login", json!(true)), ("password_recovery", json!(true)),
+                       ("control_ok", json!(true)), ("retry_after", json!(0)),
+                       ("ticket_result", json!("unauthorized")), ("retry_after", json!("30")),
+                       ("need_trust", Value::Null)] {
+        let mut data = pending_exchange();
+        data[key] = bad;
+        let invalid = bridge_result(false, data);
+        assert_eq!(pending_exchange_delay(&invalid), None);
+        assert!(matches!(login_status(&invalid, "password_login"), "need_sms" | "need_trust" | "auth_required"));
+        assert_eq!(tick_status(&invalid), "auth_required");
+    }
+    let contradictory = bridge_result(true, pending_exchange());
+    assert_eq!(login_status(&contradictory, "trust_device"), "auth_required");
+    assert_eq!(tick_status(&contradictory), "auth_required");
+}
+
+#[tokio::test]
+async fn verified_login_returns_accepted_and_only_enabled_accounts_are_scheduled() {
+    let f = Fixture::new();
+    let a = f.account();
+    let s = &f.state;
+    let mut headers = HeaderMap::new();
+    let session = s.db.create_session(&a.tenant_id, 1).unwrap();
+    headers.insert("x-session-token", session.parse().unwrap());
+    for enabled in [true, false] {
+        let r = api_enable(State(s.clone()), headers.clone(), Path(a.id.clone()), Json(json!({"enabled":enabled}))).await;
+        assert_eq!(r.status(), StatusCode::OK);
+        let current = s.db.get_cloud_account(&a.id).unwrap().unwrap();
+        if !enabled { assert_eq!(current.status, "ticket_pending"); }
+        let start = Instant::now();
+        let mut schedule = s.schedule.lock().await;
+        let login = finish_login(s, &current, "trust_device", bridge_result(false, pending_exchange())).await;
+        let reply = login_reply(s, &mut schedule, login, false);
+        assert_eq!(reply.status(), StatusCode::ACCEPTED);
+        let body = axum::body::to_bytes(reply.into_body(), 8192).await.unwrap();
+        let body: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(body["data"]["status"], "ticket_pending");
+        assert_eq!(body["data"]["enabled"], enabled);
+        assert!(body["data"]["last_ok_at"].is_null());
+        assert_eq!(schedule.contains_key(&a.id), enabled);
+        if enabled {
+            assert!(schedule[&a.id].at >= start + Duration::from_secs(7200));
+            assert!(schedule[&a.id].at <= Instant::now() + Duration::from_secs(7200));
+        }
+        drop(schedule);
+        assert_eq!(run_due_accounts(s).await.unwrap().is_some(), enabled);
+        assert!(!s.db.desktops_ready().unwrap());
+        assert_eq!(s.db.dashboard_stats(None).unwrap()["online_accounts"], 0);
+        assert!(f.lines("starts").is_empty());
+    }
+    let waiting = s.db.get_cloud_account(&a.id).unwrap().unwrap();
+    let found = bridge_result(true, json!({"selected":{"machine_id":"machine"}}));
+    assert_eq!(sync_discovery(s, &waiting, &found).unwrap().status, "ready");
+}
+
+#[tokio::test]
+async fn verified_recovery_waits_for_exchange_without_repeating_the_login() {
+    let f = Fixture::new();
+    let reply = json!({"ok":false, "data":pending_exchange()});
+    let a = f.recovery_fixture(&reply.to_string());
+    let s = &f.state;
+    let start = Instant::now();
+    let next = run_due_accounts(s).await.unwrap().unwrap();
+    assert!(next >= start + Duration::from_secs(7200));
+    assert!(next <= Instant::now() + Duration::from_secs(7200));
+    let waiting = s.db.get_cloud_account(&a.id).unwrap().unwrap();
+    assert_eq!(waiting.status, "ticket_pending");
+    assert!(!waiting.awaiting_login());
+    assert!(waiting.last_ok_at.is_none());
+    assert!(s.db.recovery_password(&a.id).unwrap().is_none());
+    assert!(!password_recovery_requested(&waiting, &bridge_result(false, json!({
+        "action":"auth_required","password_recovery":true,"needs_login":true
+    }))));
+    assert_eq!(run_due_accounts(s).await.unwrap(), Some(next));
+    assert_eq!(f.lines("requests"), ["keepalive-tick", "recover-login"]);
+    s.schedule.lock().await.clear();
+    assert!(run_due_accounts(s).await.unwrap().is_some());
+    assert_eq!(s.db.get_cloud_account(&a.id).unwrap().unwrap().status, "online");
+    assert_eq!(f.lines("requests"), ["keepalive-tick", "recover-login", "keepalive-tick"]);
+    assert_eq!(f.lines("starts").len(), 1);
+    s.bridge.shutdown().await;
+}
+
+#[tokio::test]
+async fn manual_tick_reports_a_wait_not_a_connection_and_stops_on_rejection() {
+    let f = Fixture::new();
+    let a = f.account();
+    let s = &f.state;
+    let mut headers = HeaderMap::new();
+    let session = s.db.create_session(&a.tenant_id, 1).unwrap();
+    headers.insert("x-session-token", session.parse().unwrap());
+    let reply = json!({"ok":false, "data":pending_exchange()});
+    fs::write(f.root.join("reply"), format!("{reply}\n")).unwrap();
+    let start = Instant::now();
+    let r = api_connect_now(State(s.clone()), headers, Path(a.id.clone())).await;
+    assert_eq!(r.status(), StatusCode::ACCEPTED);
+    assert!(run_due_accounts(s).await.unwrap().unwrap() >= start + Duration::from_secs(7200));
+    assert_eq!(f.lines("requests").len(), 1);
+    let denied = json!({"ok":false, "data":{"action":"auth_required","password_recovery":false}});
+    fs::write(f.root.join("reply"), format!("{denied}\n")).unwrap();
+    s.schedule.lock().await.clear();
+    assert!(run_due_accounts(s).await.unwrap().is_none());
+    assert!(run_due_accounts(s).await.unwrap().is_none());
+    assert_eq!(f.lines("requests").len(), 2);
+    assert_eq!(s.db.get_cloud_account(&a.id).unwrap().unwrap().status, "auth_required");
     s.bridge.shutdown().await;
 }
 

@@ -419,6 +419,118 @@ class AuthBoundaries(unittest.TestCase):
             self.assertEqual(self.state.access_token, "new-token")
             self.assertEqual(self.transport.post.call_args.args[1]["accessTicket"], "new-ticket")
 
+    def reload_login(self):
+        self.state = self.store.load_state("fixture")
+        self.client = service.CloudPcProtocolClient(self.transport, self.account, self.device, self.state)
+        self.ctx = (self.store, self.client, self.account, self.device, self.state, self.transport)
+
+    def test_verified_logins_resume_only_the_exchange_after_a_temporary_failure(self):
+        throttled = reply({"errorCode": 429})
+        throttled.headers = {"Retry-After": "180"}
+        cases = [(bridge.cmd_password_login, builders.LOGIN_VERIFY_PATH, throttled, 180),
+                 (bridge.cmd_sms_login, builders.VERIFY_SMS_PATH, ReadTimeout("private"), 30),
+                 (bridge.cmd_trust_device, builders.TRUST_DEVICE_PATH, reply({"errorCode": 503}), 30),
+                 (bridge.cmd_two_factor, builders.VERIFY_TWO_FACTOR_SMS_PATH, throttled, 180),
+                 (bridge.cmd_recover_login, builders.LOGIN_VERIFY_PATH, ReadTimeout("private"), 30)]
+        for command, login_path, failure, delay in cases:
+            with self.subTest(command=command.__name__):
+                self.transport.reset_mock()
+                self.state = SessionState(last_connect_id="existing", auth_required=True,
+                                          password_recovery_allowed=command == bridge.cmd_recover_login)
+                bridge.save_all(self.store, "fixture", self.account, self.device, self.state)
+                self.reload_login()
+                self.transport.post.side_effect = [reply({**OK, "body": {"accessTicket": "private-ticket"}}),
+                    failure, reply({**OK, "body": {"accessToken": "private-token"}}), reply(OK)]
+                with patch.object(bridge.time, "time", return_value=1000), patch.object(bridge.time, "sleep") as sleep:
+                    result = self.run_cmd(command)
+                sleep.assert_not_called()
+                self.assertFalse(result["ok"])
+                self.assertNotIn("private", str(result))
+                data = result["data"]
+                self.assertEqual((data["action"], data["retry_after"]), ("ticket_pending", delay))
+                self.assertTrue(data["has_ticket"])
+                self.assertFalse(any(data[k] for k in ("need_trust", "need_sms", "has_token", "password_recovery")))
+                self.reload_login()
+                self.assertTrue(self.state.auth_refresh_pending)
+                self.assertFalse(self.state.auth_required or self.state.password_recovery_allowed)
+                with patch.object(bridge.time, "time", return_value=1000 + delay - 1):
+                    status = self.run_cmd(bridge.cmd_status)["data"]["state"]
+                    self.assertEqual(status["ticket_retry_at"], 1000 + delay)
+                    self.assertFalse(status["has_token"])
+                    self.assertNotIn("private", str(status))
+                    self.assertEqual(self.run_cmd(desktop=LIVE)["data"]["retry_after"], 1)
+                    self.assertFalse(self.run_cmd(bridge.cmd_recover_login)["ok"])
+                    self.args.code_type = "trust"
+                    for duplicate in (bridge.cmd_send_sms, bridge.cmd_trust_device, bridge.cmd_password_login,
+                                      bridge.cmd_sms_login, bridge.cmd_two_factor):
+                        self.assertEqual(self.run_cmd(duplicate)["data"]["action"], "ticket_pending")
+                self.assertEqual(self.paths, [login_path, service.VERIFY_ACCESS_TICKET_PATH])
+                self.reload_login()
+                with patch.object(bridge.time, "time", return_value=1000 + delay):
+                    confirmed = self.run_cmd(desktop=LIVE)
+                self.assertTrue(confirmed["ok"])
+                self.assertEqual(confirmed["data"]["action"], "heartbeat")
+                self.assertEqual(self.paths, [login_path, service.VERIFY_ACCESS_TICKET_PATH,
+                                              service.VERIFY_ACCESS_TICKET_PATH, builders.UPDATE_SESSION_STATUS_PATH])
+                self.reload_login()
+                self.assertFalse(self.state.auth_refresh_pending or self.state.ticket_retry_at)
+                self.assertEqual(self.state.last_connect_id, "existing")
+                self.assertNotIn("ticket_retry_at", self.run_cmd(bridge.cmd_status)["data"]["state"])
+
+    def test_ticket_denial_after_verification_never_queues_a_new_login(self):
+        for response, reason in [(DENIED, "unauthorized"), ({"errorCode": 403}, "blocked"),
+                                 ({"errorCode": 30002009}, "trust"), ({"needSms": True}, "sms"),
+                                 ({**OK, "body": {"accessToken": " "}}, "missing_token")]:
+            with self.subTest(reason=reason):
+                self.transport.reset_mock()
+                self.transport.post.side_effect = [reply({**OK, "body": {"accessTicket": "ticket"}}), reply(response)]
+                result = self.run_cmd(bridge.cmd_trust_device)
+                self.assertEqual(result["data"]["action"], "auth_required")
+                self.assertEqual(result["data"]["ticket_result"], reason)
+                self.assertNotIn("retry_after", result["data"])
+                self.reload_login()
+                self.assertTrue(self.state.auth_required)
+                self.assertFalse(self.state.auth_refresh_pending or self.state.ticket_retry_at)
+                self.assertFalse(self.run_cmd()["data"]["password_recovery"])
+                self.assertFalse(self.run_cmd(bridge.cmd_recover_login)["ok"])
+                self.assertEqual(self.paths, [builders.TRUST_DEVICE_PATH, service.VERIFY_ACCESS_TICKET_PATH])
+
+    def test_fresh_ticket_backoff_and_then_rejection_stop_without_replaying_verification(self):
+        self.transport.post.side_effect = [reply({**OK, "body": {"accessTicket": "fresh"}}),
+            reply({"errorCode": 503}), ReadTimeout("private"), reply(DENIED)]
+        with patch.object(bridge.time, "time", return_value=1000):
+            self.assertEqual(self.run_cmd(bridge.cmd_trust_device)["data"]["retry_after"], 30)
+        self.reload_login()
+        self.state.desktop_retry_at = 1060
+        with patch.object(bridge.time, "time", return_value=1010):
+            waiting = self.run_cmd()["data"]
+            self.assertEqual((waiting["action"], waiting["retry_after"]), ("ticket_pending", 50))
+        with patch.object(bridge.time, "time", return_value=1060):
+            again = self.run_cmd()["data"]
+            self.assertEqual((again["action"], again["retry_after"]), ("ticket_pending", 60))
+        self.reload_login()
+        with patch.object(bridge.time, "time", return_value=1120):
+            data = self.run_cmd()["data"]
+            self.assertEqual((data["action"], data["ticket_result"]), ("auth_required", "unauthorized"))
+        self.assertFalse(data["password_recovery"])
+        self.assertFalse(self.run_cmd(bridge.cmd_recover_login)["ok"])
+        self.assertEqual(self.paths, [builders.TRUST_DEVICE_PATH] + [service.VERIFY_ACCESS_TICKET_PATH] * 3)
+
+    def test_delayed_exchange_cannot_register_or_select_an_unbound_desktop(self):
+        self.account.machine_id = None
+        self.transport.post.side_effect = [reply({**OK, "body": {"accessTicket": "fresh"}}),
+            reply({"errorCode": 503}), reply({**OK, "body": {"accessToken": "fresh"}})]
+        self.assertFalse(self.run_cmd(bridge.cmd_sms_login)["ok"])
+        with patch.object(bridge.time, "time", return_value=self.state.ticket_retry_at), patch.object(
+            CloudPcRunner, "connect_once"
+        ) as register:
+            self.assertEqual(self.run_cmd()["data"]["action"], "machine_missing")
+            self.state.last_connect_id = "stale"
+            self.assertEqual(self.run_cmd()["data"]["action"], "machine_missing")
+        register.assert_not_called()
+        self.assertTrue(self.store.load_state("fixture").auth_refresh_pending)
+        self.assertEqual(self.paths, [builders.VERIFY_SMS_PATH] + [service.VERIFY_ACCESS_TICKET_PATH] * 2)
+
     def test_failed_trust_and_failed_ticket_exchange_are_not_success(self):
         self.transport.post.side_effect = [reply({"errorCode": "400"}),
             reply({**OK, "body": {"accessTicket": "new", "isCurrentDeviceTrustBeforeLogin": False}}), reply(DENIED)]
