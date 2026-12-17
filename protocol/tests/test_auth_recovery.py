@@ -778,6 +778,40 @@ class AuthBoundaries(unittest.TestCase):
         self.assertEqual(self.run_cmd()["data"]["action"], "recovery_backoff")
         self.assertNotIn(builders.MACHINE_CONNECT_PATH, self.paths)
 
+    def test_desync_after_handshake_cannot_register_or_trigger_login(self):
+        broken = {**READY, "tls_stream_desync": True}
+        self.transport.post.side_effect = [reply({**OK, "body": [{"machineId": "bound"}]}), reply(OK), reply(OK)]
+        with patch.object(bridge, "_fetch_csap", return_value={"session_params": {}}), patch.object(
+            bridge, "start_desktop_session", return_value={"ok": True, "status": broken}
+        ):
+            result = self.run_cmd()["data"]
+        self.assertEqual(result["action"], "connect_failed")
+        self.assertEqual(result["failure"]["kind"], "tls_stream_desync")
+        self.assertGreaterEqual(result["retry_after"], 120)
+        self.assertNotIn(builders.MACHINE_CONNECT_PATH, self.paths)
+        self.assertFalse(self.state.auth_required)
+        self.assertEqual(self.state.access_token, "old")
+
+    def test_live_tls_failure_is_charged_once_even_across_workers(self):
+        self.state.last_connect_id = "registered"
+        stale = {**READY, "tls_stream_desync": True, "close_at": 1000,
+                 "close_reason": "TLS record authentication failed"}
+        self.assertFalse(bridge.desktop_status_live(stale))
+        self.assertFalse(bridge.desktop_status_live({**READY, "close_reason": "closed"}))
+        self.store.save_account(self.account)
+        with patch.object(bridge.time, "time", return_value=1010), patch.object(bridge, "_settle_delay", return_value=140):
+            first = self.run_cmd(desktop=stale)["data"]
+        self.assertEqual((first["action"], first["retry_after"]), ("recovery_backoff", 140))
+        self.assertEqual(first["failure_kind"], "tls_stream_desync")
+        self.reload_login()
+        with patch.object(bridge.time, "time", return_value=1040):
+            later = self.run_cmd(desktop=stale)["data"]
+        self.assertEqual((later["fail_streak"], later["retry_after"]), (1, 110))
+        self.assertEqual(self.state.desktop_retry_at, 1150)
+        self.assertEqual(self.state.last_connect_id, "registered")
+        self.assertEqual((self.state.access_token, self.state.access_ticket), ("old", "ticket"))
+        self.transport.post.assert_not_called()
+
     def test_failed_cold_start_schedules_the_later_of_backoff_and_holder_release(self):
         path = self.root / "desktop_holder"
         path.mkdir()

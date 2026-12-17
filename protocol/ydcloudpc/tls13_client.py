@@ -108,26 +108,47 @@ class _KeyState:
 
 
 class _RecordReader:
-    def __init__(self, sock: socket.socket):
-        self.sock = sock
+    """Keep at most one incomplete record across caller-owned read deadlines."""
 
-    def read_exact(self, n: int) -> bytes:
-        out = bytearray()
-        while len(out) < n:
-            chunk = self.sock.recv(n - len(out))
+    def __init__(self, sock: socket.socket, telemetry: dict | None = None):
+        self.sock = sock
+        self._pending = bytearray()
+        self._telemetry = telemetry if telemetry is not None else {}
+
+    def _fill(self, size: int) -> None:
+        while len(self._pending) < size:
+            try:
+                chunk = self.sock.recv(size - len(self._pending))
+            except TimeoutError:
+                if self._pending:
+                    t = self._telemetry
+                    t["partial_record_timeouts"] = t.get("partial_record_timeouts", 0) + 1
+                raise
             if not chunk:
                 raise TLS13Error("TLS peer closed the connection")
-            out.extend(chunk)
-        return bytes(out)
+            self._pending.extend(chunk)
 
     def read_record(self) -> tuple[int, int, bytes, bytes]:
-        header = self.read_exact(5)
+        # Commit the header and payload together. A timeout after byte five
+        # must not make the next recv interpret ciphertext as a new header.
+        self._fill(5)
+        header = bytes(self._pending[:5])
         rec_type, legacy_version, length = struct.unpack(">BHH", header)
-        if length > 18432:
+        limit = 16384 + (256 if rec_type == 23 else 0)  # RFC 8446 §5.1–5.2
+        if rec_type not in (20, 21, 22, 23) or legacy_version != 0x0303 or not 0 < length <= limit:
+            self._telemetry.update({
+                "stream_desync": True,
+                "desync_record_type": rec_type,
+                "desync_legacy_version": legacy_version,
+                "desync_record_len": length,
+            })
             raise TLS13Error(
-                f"TLS record too large: {length} type={rec_type} version={legacy_version:#06x} header={header.hex()}"
+                "TLS record stream desynchronized "
+                f"type={rec_type} version={legacy_version:#06x} len={length}"
             )
-        payload = self.read_exact(length)
+        self._fill(5 + length)
+        payload = bytes(self._pending[5:])
+        self._pending.clear()
         return rec_type, legacy_version, header, payload
 
 
@@ -154,7 +175,7 @@ class TLS13Client:
         })
         if timeout is not None:
             self._sock.settimeout(timeout)
-        self._reader = _RecordReader(sock)
+        self._reader = _RecordReader(sock, self.telemetry)
         self._closed = False
         self._app_buf = bytearray()
         self._hs_buf = bytearray()
@@ -479,18 +500,6 @@ class TLS13Client:
             recent.append([int(rec_type), len(payload), int(self._server_app_seq), id(self)])
             if len(recent) > 64:
                 del recent[:-48]
-            if int(_legacy_version) != 0x0303 or int(rec_type) not in (20, 21, 22, 23):
-                self.telemetry.update({
-                    "stream_desync": True,
-                    "desync_record_type": int(rec_type),
-                    "desync_legacy_version": int(_legacy_version),
-                    "desync_record_len": len(payload),
-                    "desync_header": header.hex(),
-                })
-                raise TLS13Error(
-                    "TLS record stream desynchronized "
-                    f"type={rec_type} version={int(_legacy_version):#06x} len={len(payload)}"
-                )
             if rec_type == 20:
                 continue
             if rec_type == 21:
@@ -622,7 +631,11 @@ class TLS13Client:
     def _send_key_update(self, request_update: int) -> None:
         assert self._client_app is not None
         msg = b"\x18\x00\x00\x01" + bytes([1 if request_update else 0])
-        self._sock.sendall(self._encrypt_record(msg, 22, self._client_app, self._client_app_seq))
+        try:
+            self._sock.sendall(self._encrypt_record(msg, 22, self._client_app, self._client_app_seq))
+        except TimeoutError as exc:
+            # This write is nested inside recv(), not a resumable read.
+            raise TLS13Error("TLS key update write timed out") from exc
         self._client_app_seq += 1
         self.key_updates_sent += 1
         self.telemetry["key_updates_sent"] = self.key_updates_sent

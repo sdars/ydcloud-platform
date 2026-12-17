@@ -55,11 +55,10 @@ def classify_desktop_failure(status: Mapping[str, Any] | None, message: str = ""
         for value in (st.get("close_reason"), st.get("last_error"), message)
     ).lower()
 
-    # A decrypted TLS stream that suddenly fails AES-GCM authentication is a
-    # protocol/key-epoch fault, not a normal network drop.  Reconnect storms
-    # make the guest/CAG reject or corrupt subsequent sessions, so back this
-    # class off for longer and let the persisted bridge deadline own retries.
-    if "tls record stream desynchronized" in failure_text:
+    # Record framing and integrity failures are distinct from a normal drop.
+    # The first observed framing error takes priority over any later error.
+    # Use the longer, persisted recovery deadline to avoid reconnect storms.
+    if st.get("tls_stream_desync") or "tls record stream desynchronized" in failure_text:
         return TLS_STREAM_DESYNC
     if "tls record authentication failed" in failure_text:
         return TLS_RECORD_AUTH_FAILED

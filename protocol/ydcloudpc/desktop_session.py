@@ -998,17 +998,50 @@ def parse_display_stream_data(body: bytes) -> dict[str, Any] | None:
 class _TeeRecvSocket:
     """Transparent socket proxy that keeps a copy of TLS application data."""
 
-    __slots__ = ("_sock", "_sink")
+    __slots__ = ("_sock", "_sink", "failure")
 
     def __init__(self, sock, sink):
         self._sock = sock
         self._sink = sink
+        self.failure = ""
+
+    def _fail(self, reason: str) -> None:
+        # Optional negotiation reads may catch an exception. Latch the first
+        # fatal error and never issue another read or write on that stream.
+        if not self.failure:
+            self.failure = reason
+            try:
+                self._sock.close()
+            except OSError:
+                pass
 
     def recv(self, *args, **kwargs):
-        data = self._sock.recv(*args, **kwargs)
-        if data:
-            self._sink(data)
+        if self.failure:
+            raise ConnectionError(self.failure)
+        try:
+            data = self._sock.recv(*args, **kwargs)
+        except (TimeoutError, ssl.SSLWantReadError):
+            raise
+        except OSError as exc:
+            # Retain the failure category, not arbitrary exception details.
+            kinds = ("TLS record stream desynchronized", "TLS record authentication failed", "TLS peer closed")
+            self._fail(next((k for k in kinds if str(exc).startswith(k)), f"TLS read failed: {type(exc).__name__}"))
+            raise
+        if not data:
+            self._fail("TLS peer closed the connection")
+            raise ConnectionError(self.failure)
+        self._sink(data)
         return data
+
+    def sendall(self, *args, **kwargs):
+        if self.failure:
+            raise ConnectionError(self.failure)
+        try:
+            return self._sock.sendall(*args, **kwargs)
+        except OSError as exc:
+            # Unlike a read timeout, sendall cannot report partial progress.
+            self._fail(f"TLS write failed: {type(exc).__name__}")
+            raise
 
     def __getattr__(self, name):
         return getattr(self._sock, name)
@@ -1184,6 +1217,13 @@ class DesktopSession:
     def __post_init__(self) -> None:
         self.profile = resolve_profile(self.profile_name)
 
+    def _transport_failure(self) -> str:
+        sock = self._ssl
+        telemetry = getattr(sock, "telemetry", None)
+        if (isinstance(telemetry, dict) and telemetry.get("stream_desync")) or self._tls_telemetry.get("stream_desync"):
+            return "TLS record stream desynchronized"
+        return sock.failure if isinstance(sock, _TeeRecvSocket) else ""
+
     def status(self) -> dict[str, Any]:
         end_at = time.time() if self.connected else self.close_at
         uptime = max(0, int(end_at - self.session_connected_at)) if self.session_connected_at else 0
@@ -1194,8 +1234,9 @@ class DesktopSession:
         if isinstance(live_telemetry, dict):
             tls_telemetry.update(live_telemetry)
             self._tls_telemetry = dict(tls_telemetry)
+        connected = self.connected and not self._transport_failure()
         return {
-            "connected": self.connected,
+            "connected": connected,
             "auth_stage": self.auth_stage,
             "ag": f"{self.ag_ip}:{self.ag_port}",
             "vmid": self.vmid,
@@ -1226,6 +1267,7 @@ class DesktopSession:
             "tls_hs_buf_len": int(tls_telemetry.get("hs_buf_len", 0) or 0),
             "tls_server_app_seq_now": int(tls_telemetry.get("server_app_seq_now", 0) or 0),
             "tls_stream_desync": bool(tls_telemetry.get("stream_desync", False)),
+            "tls_partial_record_timeouts": int(tls_telemetry.get("partial_record_timeouts", 0)),
             "tls_next_key_seq0_decrypts": bool(tls_telemetry.get("next_key_seq0_decrypts", False)),
             "tls_same_key_prev_seq_decrypts": bool(tls_telemetry.get("same_key_prev_seq_decrypts", False)),
             "tls_same_key_next_seq_decrypts": bool(tls_telemetry.get("same_key_next_seq_decrypts", False)),
@@ -1366,7 +1408,7 @@ class DesktopSession:
             # Preserve 0: password path sends 0x52 body=0; "or 1" would hide it.
             "logon_type": int(getattr(self, "logon_type", 1) if getattr(self, "logon_type", None) is not None else 1),
             "auth_complete": bool(
-                self.connected
+                connected
                 and self.ice_sent
                 and self._ssl
                 and (
@@ -1387,7 +1429,7 @@ class DesktopSession:
         """
         if int(self.step2_code or 0) != 200 or not self.ice_sent:
             return False
-        if self._ssl is not None or self.tls_server_hello_seen:
+        if self._ssl is not None or self.tls_server_hello_seen or self._tls_telemetry.get("stream_desync"):
             return False
         kind = str(self.tls_error_kind or "")
         return kind.endswith("_before_server_hello") or kind in {"peer_closed", "timeout", "tls_timeout"}
@@ -1422,6 +1464,7 @@ class DesktopSession:
             self.ticket_ok = False
             self.main_init_seen = False
             self.agent_logon_sent = False
+            self.server_disconnect_sent = False
             self.tls_app_rx = 0
             self.tls_app_tx = 0
             self.tls_server_hello_seen = False
@@ -2861,8 +2904,6 @@ class DesktopSession:
                                                                     chunk = ssock.recv(65536)
                                                                 except socket.timeout:
                                                                     return
-                                                                except Exception:
-                                                                    return
                                                                 if chunk:
                                                                     self.tls_app_rx += len(chunk)
                                                                     mux_buf.extend(chunk)
@@ -3278,7 +3319,7 @@ class DesktopSession:
             except Exception as exc:
                 spice_err = str(exc)
 
-            self.connected = bool(s2.get("ok") and tls_ok and (self.ice_sent or not ice))
+            self.connected = bool(s2.get("ok") and tls_ok and (self.ice_sent or not ice) and not self._transport_failure())
             self.aux_connected = False
             aux_err = ""
             try:
@@ -3358,6 +3399,10 @@ class DesktopSession:
     def _start_hold_if_ready(self, link: dict[str, Any]) -> bool:
         # Use the existing connect result as the thread gate. A socket with
         # application data alone is not evidence of a usable proxy desktop.
+        failure = self._transport_failure()
+        if failure:
+            self._mark_close(failure)
+            return False
         if not self.connected:
             return False
         if self.proxy_mode and not (self.main_linked or self.ticket_ok or self.main_init_seen):
@@ -3935,7 +3980,7 @@ class DesktopSession:
 
     def _send_server_disconnect_vm_unlocked(self) -> bool:
         sock = self._ssl
-        if sock is None or not bool(getattr(self, "main_linked", False)):
+        if sock is None or self._transport_failure() or not bool(getattr(self, "main_linked", False)):
             return False
         serial = int(getattr(self, "_spice_serial", 1) or 1)
         message = build_spice_data_header(
@@ -5725,7 +5770,8 @@ def desktop_status_live(status: dict[str, Any] | None) -> bool:
     disconnected holder look reusable; the socket itself has to be connected.
     """
     st = status if isinstance(status, dict) else {}
-    return bool(st.get("connected") and (st.get("auth_complete") or st.get("main_linked")))
+    return bool(st.get("connected") and not st.get("tls_stream_desync") and not st.get("close_reason")
+                and (st.get("auth_complete") or st.get("main_linked")))
 
 
 def _start_desktop_session_unlocked(account_id: str, params: dict[str, Any]) -> dict[str, Any]:

@@ -1,5 +1,11 @@
 # Changelog
 
+## v1.0.10 — 2026-12-17
+
+- Resume partial TLS reads after timeouts without losing record boundaries or consuming the next record.
+- Reject invalid headers before reading the body. Stop using a failed stream, even during optional channel setup, and never report it as a live desktop or clean teardown.
+- Persist a TLS failure observed between scheduler ticks once, respecting both the original backoff and the teardown deadline without changing login or power state.
+
 ## v1.0.9 — 2026-12-17
 
 - Distinguish cloud login, desktop transport and first-party browser sessions. Keep the previous login state on transient interactive errors and honor the exchange deadline for existing as well as newly verified accounts.

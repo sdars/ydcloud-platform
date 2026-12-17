@@ -73,7 +73,7 @@ def write_reconnect_marker(status_path: Path, status: dict) -> None:
     """Persist the teardown boundary for the next holder start."""
     path = status_path.with_name("reconnect_marker.json")
     reason = str(status.get("close_reason") or status.get("last_error") or "").lower()
-    clean = bool(status.get("server_disconnect_sent")) and not bool(reason)
+    clean = bool(status.get("server_disconnect_sent")) and not reason and not status.get("tls_stream_desync")
     payload = {
         "at": time.time(),
         # A DISCONNECT_VM sent on an already-corrupt TLS stream cannot be

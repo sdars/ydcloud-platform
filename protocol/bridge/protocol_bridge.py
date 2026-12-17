@@ -121,6 +121,7 @@ def _public_status_dict(st: dict[str, Any]) -> dict[str, Any]:
         "tls_hs_buf_len",
         "tls_server_app_seq_now",
         "tls_stream_desync",
+        "tls_partial_record_timeouts",
         "tls_next_key_seq0_decrypts",
         "tls_same_key_prev_seq_decrypts",
         "tls_same_key_next_seq_decrypts",
@@ -191,16 +192,18 @@ def public_desktop_status(account_id: str) -> dict[str, Any]:
 def public_start_result(result: dict[str, Any]) -> dict[str, Any]:
     if not isinstance(result, dict):
         return {}
+    status = _public_status_dict(result.get("status") or {})
+    ok = bool(result.get("ok") and desktop_status_live(status))
     reason = ""
-    if not result.get("ok"):
-        reason = str(result.get("message") or result.get("last_error") or "")
+    if not ok:
+        reason = str(status.get("close_reason") or result.get("message") or result.get("last_error") or "")
         reason = str(redact(" ".join(reason.split())))[:300]
     return {
-        "ok": bool(result.get("ok")),
+        "ok": ok,
         "reused": bool(result.get("reused")),
         "starting": bool(result.get("starting")),
-        "status": _public_status_dict(result.get("status") or {}),
-        "message": "" if result.get("ok") else "desktop session not ready",
+        "status": status,
+        "message": "" if ok else "desktop session not ready",
         "reason": reason,
     }
 
@@ -940,6 +943,17 @@ def cmd_keepalive_tick(args: argparse.Namespace) -> None:
         # early.
         retry_at = float(getattr(state, "desktop_retry_at", 0.0) or 0.0)
         settle = 0 if live_before else _settle_delay(args, now)
+        # A live holder can fail between ticks, outside the startup error
+        # handler. Charge that close once, using the actual close time so
+        # reading the same snapshot cannot keep extending the deadline.
+        closed = ds.get("close_at")
+        if (not live_before and state.last_connect_id and isinstance(closed, (int, float))
+                and state.desktop_last_failure_at < closed <= now
+                and classify_desktop_failure(ds) in (TLS_RECORD_AUTH_FAILED, TLS_STREAM_DESYNC)):
+            _record_desktop_failure(state, {}, ds, "TLS transport failed", closed)
+            retry_at = max(retry_at, state.desktop_retry_at, now + settle if settle else 0)
+            state.desktop_retry_at = retry_at
+            store.save_state(args.account_id, state)
         # Recovery deadlines are protocol safety state, not a mode preference.
         # Periodic tenants must obey them too; otherwise an interval of a few
         # seconds can recreate the same CAG/TLS reconnect storm that persistent
