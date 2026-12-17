@@ -301,6 +301,8 @@ def _auth_failure(store, client, args, cause: AuthenticationRequired) -> None:
     else:
         action, message = _auth_rejected(client, cause)
     store.save_state(args.account_id, state)
+    if action == "control_error" and _deferred_exchange(client, evidence={"auth_reason": cause.reason, **ages}):
+        return
     out(False, {"action": action, "control_ok": False, "connect_id": state.last_connect_id,
                 "auth_reason": cause.reason, **_ticket_evidence(client), **ages,
                 "password_recovery": state.password_recovery_allowed, "power_state": "unknown",
@@ -491,18 +493,18 @@ TRANSIENT_EXCHANGE = {"rate_limited", "provider_error", "unconfirmed"}
 
 
 def _waiting_for_exchange(state: SessionState) -> bool:
-    """Only a newly issued ticket awaiting its first token; never a challenge."""
-    return bool(state.auth_refresh_pending and not state.auth_required and state.access_ticket
-                and not state.access_token and state.ticket_retry_at > 0)
+    """Both initial and subsequent exchanges have the same durable deadline."""
+    return bool(not state.auth_required and state.access_ticket and not state.access_token
+                and state.ticket_retry_at > 0 and (state.auth_refresh_pending or state.ticket_fail_streak > 0))
 
 
-def _deferred_exchange(client, *, wait: int = 0) -> bool:
+def _deferred_exchange(client, *, wait: int = 0, evidence: dict | None = None) -> bool:
     state = client.state
     if not _waiting_for_exchange(state) or client.ticket_result not in TRANSIENT_EXCHANGE | {"backoff"}:
         return False
     # An elapsed deadline is still a scheduled retry, never an in-place replay.
     delay = max(1, wait, math.ceil(state.ticket_retry_at - time.time()))
-    out(False, {"action": "ticket_pending", "ticket_result": client.ticket_result,
+    out(False, {**(evidence or {}), "action": "ticket_pending", "ticket_result": client.ticket_result,
                 "retry_after": delay, "has_ticket": True, "has_token": False,
                 "need_sms": False, "need_trust": False, "password_recovery": False,
                 "control_ok": False, "connect_id": state.last_connect_id},
@@ -510,7 +512,15 @@ def _deferred_exchange(client, *, wait: int = 0) -> bool:
     return True
 
 
+def _login_unconfirmed() -> None:
+    out(False, {"action": "login_unconfirmed", "control_ok": False},
+        "登录服务暂不可用，本次登录未确认。未更改原有登录状态。")
+
+
 def _complete_login(store, client, args, result, *, automated=False) -> None:
+    if result.temporary and not automated:
+        _login_unconfirmed()
+        return
     state = client.state
     state.password_recovery_allowed = False
     state.auth_refresh_pending = False
@@ -763,6 +773,8 @@ def cmd_status(args: argparse.Namespace) -> None:
         "state": {
             "has_token": bool(state.access_token and not state.auth_required),
             "auth_required": state.auth_required,
+            "login_pending": bool(state.auth_refresh_pending and not state.auth_required),
+            **_credential_ages(state),
             **({"ticket_retry_at": state.ticket_retry_at} if _waiting_for_exchange(state) else {}),
             "has_ticket": bool(state.access_ticket and not state.auth_required),
             "mobile": state.mobile,
@@ -974,6 +986,9 @@ def cmd_keepalive_tick(args: argparse.Namespace) -> None:
             device_info = client.get_device_info()
             try:
                 check_desktop_ready(device_info, account.machine_id)
+                # An authenticated resource query confirms the cloud login.
+                # Later desktop connection failures are a separate lifecycle.
+                state.auth_refresh_pending = False
             except DesktopUnavailable as exc:
                 # Only the control plane can opt this exact binding into boot.
                 # Never infer authorization from a CLI mode or cached machine.
@@ -1354,6 +1369,12 @@ def main() -> int:
             "logout": cmd_logout,
         }[args.cmd](args)
         return 0
+    except (RequestException, TimeoutError, ConnectionError) as exc:
+        if args.cmd in {"password-login", "sms-login", "trust-device", "two-factor"}:
+            _login_unconfirmed()
+        else:
+            out(False, message=_safe_error(exc))
+        return 1
     except Exception as exc:
         out(False, message=_safe_error(exc))
         return 1

@@ -1,5 +1,11 @@
 # Changelog
 
+## v1.0.9 — 2026-12-17
+
+- Distinguish cloud login, desktop transport and first-party browser sessions. Keep the previous login state on transient interactive errors and honor the exchange deadline for existing as well as newly verified accounts.
+- Confirm cloud login separately from desktop start. Display credential ages without inferring provider expiry or adding traffic.
+- Add bounded, foreground-only renewal for new opt-in browser logins. Preserve legacy expiry, reject late unauthorized events, and revoke sessions on logout or tenant suspension.
+
 ## v1.0.8 — 2026-12-17
 
 - Reject stale console confirmations and newly pooled targets. Use the current database binding for device operations via the same worker; clear stale pool and instance data on selection.

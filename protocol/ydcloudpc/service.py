@@ -85,10 +85,10 @@ def auth_reason(response: Any) -> str:
             or (not issued and body.get("code") and body.get("refreshCode"))
             or (not issued and any(k in message for k in ("二次验证", "双因子", "短信验证", "验证码登录", "mfa", "two-factor")))):
         return "sms"
-    if any(code == "429" or (len(code) == 3 and code.startswith("5")) for code in codes):
-        return ""  # transient failure, not evidence that a credential was revoked
     if "401" in codes and codes - {"", "0", "200", "401", "success"}:
         return "blocked"
+    if any(code == "429" or (len(code) == 3 and code.startswith("5")) for code in codes):
+        return ""  # transient failure, not evidence that a credential was revoked
     for key in ("ticket", "token"):
         if any(key + suffix in message for suffix in ("失效", "已失效", "过期", "已过期", "无效", "expired")):
             return key + "_invalid"
@@ -202,6 +202,7 @@ class LoginResult:
     need_sms: bool = False
     need_trust: bool = False
     message: str = ""
+    temporary: bool = False
 
 
 class CloudPcProtocolClient:
@@ -226,6 +227,13 @@ class CloudPcProtocolClient:
             and not (body.get("accessToken") or body.get("token"))
         )
         sms = decision == "sms"
+        code = response_error_code(resp)
+        # A failed transport or throttled login does not revoke an earlier
+        # session. Do not install anything from the response, reuse the old
+        # token as proof of success, or replay this interactive login.
+        if (not decision and not trust and (code in {"408", "429"} or
+                (len(code) == 3 and code.isdigit() and code.startswith("5")))):
+            return LoginResult(False, self.state, None, message="登录服务暂不可用", temporary=True)
         accepted = is_ok(resp) and not (trust or decision)
         self.state.access_token = self.state.access_ticket = None
         self.state.token_received_at = self.state.ticket_received_at = 0

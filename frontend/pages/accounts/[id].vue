@@ -19,7 +19,7 @@ const auth = useAuth()
 const toast = useToast()
 const {
   formatDate, relativeTime, statusMeta, modeLabel, authTypeLabel, maskIdentity,
-  loginPaused, exchangeNotice, closeKind, maskIdentifier, maskPhone, formatBytes, channelLabel, desktopStage, actionLabel, logSummary, safeText, safeDisplay
+  loginPaused, cloudLoginState, exchangeNotice, closeKind, maskIdentifier, maskPhone, formatBytes, channelLabel, desktopStage, actionLabel, logSummary, safeText, safeDisplay
 } = useFormatters()
 
 const accountId = computed(() => String(route.params.id || ''))
@@ -81,7 +81,10 @@ const recommendedVerify = computed<VerifyMode | 'password' | ''>(() => {
   if (!account.value || account.value.status === 'ticket_pending') return ''
   if (account.value.status === 'need_trust') return 'trust'
   if (account.value.status === 'need_sms') return 'two-factor'
-  if (loginPaused(account.value.status) || (!protocolState.value?.has_token && !protocolState.value?.has_ticket)) return account.value.auth_type === 'sms' ? 'sms' : 'password'
+  const state = protocolState.value
+  if (loginPaused(account.value.status) || state?.auth_required || (state?.has_token === false && state.has_ticket === false)) {
+    return account.value.auth_type === 'sms' ? 'sms' : 'password'
+  }
   return ''
 })
 const hasMachine = computed(() => Boolean(account.value?.machine_id))
@@ -508,7 +511,7 @@ usePoll(() => {
         <div class="overview-grid">
           <section class="surface section-card auth-section">
             <header class="section-card__head"><div><p class="eyebrow">AUTHENTICATION</p><h2>登录与验证</h2></div><span class="section-meta">凭据保存：{{ account.has_password ? '已保存' : '未保存' }}</span></header>
-            <p class="section-intro">所有验证都会直接调用真实协议接口。根据账号当前状态选择对应方式，完成后状态会自动刷新。</p>
+            <p class="section-intro">云账号：{{ cloudLoginState(account.status, protocolState) }}。桌面断开不代表登录失效。</p>
             <p v-if="account.status === 'ticket_pending'">请等待换票结果，不需要再次验证。</p>
             <div v-else class="auth-action-grid">
               <button class="auth-action" :class="{ 'auth-action--recommended': recommendedVerify === 'password' }" type="button" @click="openPasswordLogin">
@@ -668,6 +671,9 @@ usePoll(() => {
           <section class="surface section-card">
             <header class="section-card__head"><div><p class="eyebrow">AUTH STATE</p><h2>认证状态</h2></div><StatusBadge :status="account.status" /></header>
             <dl class="telemetry-list">
+              <div><dt>云账号登录</dt><dd>{{ cloudLoginState(account.status, protocolState) }}</dd></div>
+              <div v-if="protocolState?.has_token && protocolState.token_age_sec != null"><dt>取得凭据至今</dt><dd>{{ Math.floor(protocolState.token_age_sec / 60) }} 分钟</dd></div>
+              <div v-if="protocolState?.has_ticket && protocolState.ticket_age_sec != null"><dt>取得票据至今</dt><dd>{{ Math.floor(protocolState.ticket_age_sec / 60) }} 分钟</dd></div>
               <div><dt>访问凭据</dt><dd>{{ protocolState?.has_token ? '已获取' : '未获取' }}</dd></div>
               <div><dt>访问票据</dt><dd>{{ protocolState?.has_ticket ? '已获取' : '未获取' }}</dd></div>
               <div><dt>绑定手机</dt><dd>{{ protocolState?.mobile ? maskPhone(protocolState.mobile) : '未返回' }}</dd></div>

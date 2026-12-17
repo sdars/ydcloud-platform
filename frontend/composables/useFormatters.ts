@@ -1,4 +1,4 @@
-import type { CloudAccount, JobLog, ProtocolDesktopStatus } from '~/types/api'
+import type { CloudAccount, JobLog, ProtocolDesktopStatus, ProtocolState } from '~/types/api'
 
 const dateFormatter = new Intl.DateTimeFormat('zh-CN', {
   month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', second: '2-digit', hour12: false
@@ -252,6 +252,16 @@ export function useFormatters() {
       'power_stopping', 'power_unconfirmed', 'machine_missing'].includes(account.status)
   }
 
+  function cloudLoginState(status: string, state?: ProtocolState | null): string {
+    if (loginPaused(status) || state?.auth_required) return '需要登录或验证'
+    if (status === 'ticket_pending' || state?.ticket_retry_at) return '等待换取访问凭据'
+    if (!state) return '暂时无法读取登录状态'
+    if (state.login_pending && state.has_token) return '已取得凭据，等待云端确认'
+    if (state.has_token) return status === 'control_error' ? '保留登录凭据，上报暂不可用' : '已取得登录凭据'
+    if (state.has_ticket) return '已取得登录票据'
+    return '尚未取得登录凭据'
+  }
+
   function exchangeNotice(account: Pick<CloudAccount, 'enabled'>): string {
     const next = account.enabled ? '守护会在等待期结束后重试。' : '守护已停用，请开启守护或稍后手动发现云桌面。'
     return '云端已签发票据，登录尚未完成。无需重填密码或验证码。' + next
@@ -348,6 +358,6 @@ export function useFormatters() {
   return {
     formatDate, relativeTime, statusMeta, actionLabel, channelLabel, modeLabel,
     authTypeLabel, maskPhone, maskIdentity, maskIdentifier, formatBytes, safeText, safeDisplay,
-    accountAttention, accountOnline, loginPaused, exchangeNotice, closeKind, desktopStage, detailRows, logSummary
+    accountAttention, accountOnline, loginPaused, cloudLoginState, exchangeNotice, closeKind, desktopStage, detailRows, logSummary
   }
 }

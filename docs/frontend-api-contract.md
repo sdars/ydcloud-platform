@@ -15,19 +15,25 @@ invent mock data or unsupported actions.
 
 ## Authentication and authorization
 
-- Login returns `{token, tenant}` and also sets the HttpOnly `yd_session` cookie.
+- Login sets the HttpOnly `yd_session` cookie. Legacy clients receive `{token, tenant}`.
 - Protected requests accept any one of:
   - Cookie `yd_session`
   - `Authorization: Bearer <token>`
   - `x-session-token: <token>`
-- The SPA uses same-origin cookies plus a local/session token fallback for
-  development and cookie-blocked contexts.
+- The SPA uses only HttpOnly cookies. It does not store access material in JS storage.
+  With explicit `remember:true, renew_on_use:true` the login response is cookie-only
+  (`{tenant}`) and allows sliding renewal on foreground use, at most once a day,
+  for up to 90 days from sign-in. Existing sessions keep their original fixed expiry.
+  A visible, trusted user interaction can mark the next normal same-origin read
+  `X-YD-Activity: foreground`. No keepalive request or background timer is added.
+  Health checks and explicit bearer/token authentication never renew sessions.
 - `tenant.role` is `admin` or `tenant`.
 - Admin: sees all accounts, all logs and the tenant directory; can activate or
   disable tenants.
 - Tenant: sees only accounts and logs owned by its `tenant_id`; may perform
   account CRUD and account workflows.
-- Unauthenticated API calls return HTTP 401 with `{ok:false,data:null,message}`.
+- Session rejection is HTTP 401 with `{ok:false,data:null,code:"session_invalid",message}`.
+  Login failure, gateway errors and provider account verification are separate.
 - Disabled sessions become invalid immediately through `/api/auth/me` or any
   protected endpoint.
 
@@ -54,7 +60,7 @@ Failure uses a non-2xx HTTP status and:
 | GET | `/api/health` | none | `{service,time,desktops_ready}`; process liveness |
 | GET | `/api/ready` | none | `{desktops_ready:true}` or HTTP 503; alert only, not a restart probe |
 | POST | `/api/auth/register` | `{username,password,display_name?}` | `Tenant` |
-| POST | `/api/auth/login` | `{username,password,remember?}` | `{token,tenant}` + cookie |
+| POST | `/api/auth/login` | `{username,password,remember?,renew_on_use?}` | `{tenant,token?}` + cookie |
 
 Registration requires username length >= 3 and password length >= 6. It does
 not create a session; the UI sends the user to login after success. The configured
@@ -183,7 +189,7 @@ id, tenant_id, account_id, action, ok, message, detail, created_at
 `protocol.data` can contain:
 
 ```text
-account, device, state {has_token,has_ticket,auth_required,ticket_retry_at?,mobile,server_login_uid,
+account, device, state {has_token,has_ticket,auth_required,login_pending,token_age_sec?,ticket_age_sec?,ticket_retry_at?,mobile,server_login_uid,
 last_connect_id,client_login_uid}, desktop {connected,auth_stage,step2_code,
 tls,ice_sent,proxy_mode,main_linked,ticket_ok,main_init_seen,agent_logon_sent,
 agent_logon_state,channels_list_seen,auth_complete,display_mode,

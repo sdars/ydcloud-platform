@@ -4,7 +4,8 @@ mod protocol;
 mod resource_tests;
 
 use axum::{
-    extract::{Path, Query, State},
+    extract::{Path, Query, Request, State},
+    middleware::{self, Next},
     http::{header, HeaderMap, HeaderValue, StatusCode},
     response::{IntoResponse, Response},
     routing::{get, post},
@@ -97,13 +98,55 @@ fn get_token(headers: &HeaderMap) -> Option<String> {
     None
 }
 
+fn invalid_session(message: &str) -> Response {
+    (StatusCode::UNAUTHORIZED, Json(json!({
+        "ok": false, "data": null, "code": "session_invalid", "message": message
+    }))).into_response()
+}
+
+fn set_session_cookie(res: &mut Response, token: &str, seconds: i64) {
+    if let Ok(mut value) = HeaderValue::from_str(&format!(
+        "yd_session={token}; Path=/; HttpOnly; SameSite=Lax; Max-Age={seconds}"
+    )) {
+        value.set_sensitive(true);
+        res.headers_mut().insert(header::SET_COOKIE, value);
+    }
+}
+
+fn activity_cookie(path: &str, headers: &HeaderMap) -> Option<String> {
+    if !matches!(path, "/auth/me" | "/dashboard" | "/accounts" | "/logs" | "/tenants")
+        && !path.starts_with("/accounts/") { return None; }
+    if headers.contains_key(header::AUTHORIZATION) || headers.contains_key("x-session-token")
+        || headers.get("x-yd-activity")?.as_bytes() != b"foreground"
+        || headers.get("sec-fetch-site").is_some_and(|s| s != "same-origin") { return None; }
+    get_token(headers)
+}
+
+async fn console_session(State(state): State<AppState>, request: Request, next: Next) -> Response {
+    // Piggyback only on successful foreground reads. Nothing runs on a timer
+    // or when a cloud account, holder, health check or API token is active.
+    let token = if request.method() == axum::http::Method::GET {
+        activity_cookie(request.uri().path(), request.headers())
+    } else { None };
+    let mut res = next.run(request).await;
+    res.headers_mut().insert(header::CACHE_CONTROL, HeaderValue::from_static("private, no-store"));
+    if let Some(token) = token.filter(|_| res.status() == StatusCode::OK) {
+        match state.db.renew_console_session(&token, Utc::now()) {
+            Ok(Some(seconds)) => set_session_cookie(&mut res, &token, seconds),
+            Ok(None) => {},
+            Err(_) => warn!("console session renewal unavailable; original expiry retained"),
+        }
+    }
+    res
+}
+
 async fn current_user(state: &AppState, headers: &HeaderMap) -> Result<Tenant, Response> {
-    let token = get_token(headers).ok_or_else(|| err(StatusCode::UNAUTHORIZED, "未登录"))?;
+    let token = get_token(headers).ok_or_else(|| invalid_session("未登录"))?;
     state
         .db
         .get_session_tenant(&token)
         .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
-        .ok_or_else(|| err(StatusCode::UNAUTHORIZED, "会话已失效"))
+        .ok_or_else(|| invalid_session("会话已失效"))
 }
 
 fn ensure_account_access(user: &Tenant, account: &CloudAccount) -> Result<(), Response> {
@@ -119,6 +162,8 @@ struct LoginReq {
     username: String,
     password: String,
     remember: Option<bool>,
+    #[serde(default)]
+    renew_on_use: bool,
 }
 
 #[derive(Deserialize)]
@@ -290,22 +335,14 @@ async fn api_register(State(state): State<AppState>, Json(req): Json<RegisterReq
 async fn api_login(State(state): State<AppState>, Json(req): Json<LoginReq>) -> Response {
     match state.db.authenticate(req.username.trim(), &req.password) {
         Ok(Some(tenant)) => {
-            let days = if req.remember.unwrap_or(true) { 30 } else { 1 };
-            match state.db.create_session(&tenant.id, days) {
+            let days = if req.remember.unwrap_or(true) { db::REMEMBER_DAYS } else { 1 };
+            let rolling = req.remember == Some(true) && req.renew_on_use;
+            match state.db.create_session(&tenant.id, days, rolling) {
                 Ok(token) => {
-                    let body = json!({
-                        "ok": true,
-                        "data": {"token": token.clone(), "tenant": tenant},
-                        "message": "登录成功"
-                    });
-                    let mut res = (StatusCode::OK, Json(body)).into_response();
-                    if let Ok(v) = HeaderValue::from_str(&format!(
-                        "yd_session={}; Path=/; HttpOnly; SameSite=Lax; Max-Age={}",
-                        token,
-                        days * 86400
-                    )) {
-                        res.headers_mut().insert(header::SET_COOKIE, v);
-                    }
+                    let mut data = json!({"tenant": tenant});
+                    if !rolling { data["token"] = json!(token); }
+                    let mut res = ok_msg(data, "登录成功").into_response();
+                    set_session_cookie(&mut res, &token, days * 86400);
                     res
                 }
                 Err(e) => err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
@@ -318,12 +355,12 @@ async fn api_login(State(state): State<AppState>, Json(req): Json<LoginReq>) -> 
 
 async fn api_logout(State(state): State<AppState>, headers: HeaderMap) -> Response {
     if let Some(token) = get_token(&headers) {
-        let _ = state.db.delete_session(&token);
+        if state.db.delete_session(&token).is_err() {
+            return err(StatusCode::SERVICE_UNAVAILABLE, "退出未确认，请重试");
+        }
     }
     let mut res = ok(json!({"logged_out": true})).into_response();
-    if let Ok(v) = HeaderValue::from_str("yd_session=; Path=/; Max-Age=0") {
-        res.headers_mut().insert(header::SET_COOKIE, v);
-    }
+    set_session_cookie(&mut res, "", 0);
     res
 }
 
@@ -448,9 +485,8 @@ async fn api_create_account(
     ok(account).into_response()
 }
 
-// A verified login can finish before the provider makes an access token
-// available. Only the bridge may attest to this state. Never infer it from
-// a cached ticket, a generic error or an unfinished verification challenge.
+// Only the bridge may attest to a deferred initial/renewal exchange.
+// Never infer it from a cached ticket or an unfinished verification challenge.
 fn pending_exchange_delay(result: &BridgeResult) -> Option<i64> {
     let data = &result.data;
     if result.ok || data["action"] != "ticket_pending" || data["has_ticket"] != true
@@ -508,12 +544,14 @@ fn sync_discovery(state: &AppState, account: &CloudAccount, result: &BridgeResul
     let select = result.ok && machine.is_some() && (bound.is_none() || bound == machine);
     let denied = !result.ok && result.data["action"] == "auth_required";
     let renewed = !result.ok && result.data["action"] == "auth_renewed";
+    let pending = pending_exchange_delay(result).is_some();
     let confirmed_without_target = result.ok && account.status == "ticket_pending" && !select;
-    if account.awaiting_login() || (!select && !denied && !renewed && !confirmed_without_target) {
+    if account.awaiting_login() || (!select && !denied && !renewed && !pending && !confirmed_without_target) {
         return Ok(account.clone());
     }
     let status = if denied && password_recovery_requested(account, result) { Some("auth_expired") }
         else if denied { Some("auth_required") }
+        else if pending { Some("ticket_pending") }
         else if renewed { Some("auth_renewed") }
         else if confirmed_without_target { Some("machine_missing") }
         else if bound.is_none() || matches!(account.status.as_str(), "logged_in" | "ticket_pending" | "machine_missing") { Some("ready") }
@@ -531,6 +569,13 @@ fn sync_discovery(state: &AppState, account: &CloudAccount, result: &BridgeResul
 async fn finish_login(
     state: &AppState, account: &CloudAccount, action: &str, res: BridgeResult,
 ) -> Result<LoginOutcome, String> {
+    if action != "recover_login" && !res.ok && res.data["action"] == "login_unconfirmed"
+        && res.data["need_sms"] != true && res.data["need_trust"] != true {
+        // Record the unsuccessful attempt, but keep the previous session,
+        // verification gate and scheduler deadline exactly as they were.
+        let _ = state.db.add_job_log(&account.tenant_id, &account.id, action, false, &res.message, res.data);
+        return Err(res.message);
+    }
     let status = login_status(&res, action);
     let success = status == "logged_in";
     let retry_after = pending_exchange_delay(&res);
@@ -562,17 +607,23 @@ async fn login_password_flow(state: &AppState, account: &CloudAccount, password:
     finish_login(state, account, "password_login", res).await
 }
 
+fn schedule_exchange(state: &AppState, schedule: &mut HashMap<String, NextRun>, account: &CloudAccount, delay: i64) {
+    if account.enabled {
+        let mut next = next_run(account.interval_seconds, 0, Some(delay));
+        if let Some(previous) = schedule.get(&account.id) { next.at = next.at.max(previous.at); }
+        schedule.insert(account.id.clone(), next);
+        state.wake_scheduler.notify_one();
+    } else {
+        schedule.remove(&account.id);
+    }
+}
+
 fn login_reply(state: &AppState, schedule: &mut HashMap<String, NextRun>,
                result: Result<LoginOutcome, String>, password_flow: bool) -> Response {
     match result {
         Ok(LoginOutcome { account: a, retry_after }) => {
             if let Some(delay) = retry_after {
-                if a.enabled {
-                    schedule.insert(a.id.clone(), next_run(a.interval_seconds, 0, Some(delay)));
-                    state.wake_scheduler.notify_one();
-                } else {
-                    schedule.remove(&a.id);
-                }
+                schedule_exchange(state, schedule, &a, delay);
                 return (StatusCode::ACCEPTED, ok(a)).into_response();
             }
             wake_account(state, schedule, &a.id);
@@ -916,6 +967,11 @@ async fn api_discover(State(state): State<AppState>, headers: HeaderMap, Path(id
     match state.bridge.discover(&runtime, &id, true).await {
         Ok(res) => {
             match sync_discovery(&state, &account, &res) {
+                Ok(a) if a.status == "ticket_pending" => {
+                    if let Some(delay) = pending_exchange_delay(&res) {
+                        schedule_exchange(&state, &mut schedule, &a, delay);
+                    }
+                }
                 Ok(a) if a.status != account.status => wake_account(&state, &mut schedule, &id),
                 Ok(_) => {}
                 Err(e) => return err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
@@ -1060,7 +1116,13 @@ async fn api_operate(
     match state.bridge.operate(&runtime, &account, &req.operate).await {
         Ok(res) => {
             let _ = state.db.add_job_log(&account.tenant_id, &id, "operate", res.ok, &res.message, res.data.clone());
-            if !res.ok && matches!(res.data["action"].as_str(), Some("auth_required" | "auth_renewed")) {
+            if let Some(delay) = pending_exchange_delay(&res) {
+                match sync_discovery(&state, &account, &res) {
+                    Ok(a) if a.status == "ticket_pending" => schedule_exchange(&state, &mut schedule, &a, delay),
+                    Err(e) => return err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+                    _ => {},
+                }
+            } else if !res.ok && matches!(res.data["action"].as_str(), Some("auth_required" | "auth_renewed")) {
                 if let Err(e) = sync_discovery(&state, &account, &res) {
                     return err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string());
                 }
@@ -1619,7 +1681,8 @@ async fn run_server() -> anyhow::Result<()> {
         .route("/logs", get(api_logs))
         .route("/tenants", get(api_list_tenants))
         .route("/tenants/:id/status", post(api_set_tenant_status))
-        .fallback(api_not_found);
+        .fallback(api_not_found)
+        .layer(middleware::from_fn_with_state(state.clone(), console_session));
 
     let static_files = ServeDir::new(&public_dir)
         .fallback(get(spa_index).with_state(state.clone()));

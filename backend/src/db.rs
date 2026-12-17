@@ -8,6 +8,9 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use uuid::Uuid;
 
+pub const REMEMBER_DAYS: i64 = 30;
+const ABSOLUTE_DAYS: i64 = 90;
+
 #[derive(Clone)]
 pub struct Db {
     conn: Arc<Mutex<Connection>>,
@@ -182,6 +185,13 @@ impl Db {
             );
             "#,
         )?;
+        // A NULL cap keeps all pre-upgrade sessions on their original fixed
+        // expiry. This additive migration is readable by the rollback image.
+        let has_cap: bool = conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('sessions') WHERE name='renew_until')",
+            [], |row| row.get(0),
+        )?;
+        if !has_cap { conn.execute("ALTER TABLE sessions ADD COLUMN renew_until TEXT", [])?; }
         let db = Self {
             conn: Arc::new(Mutex::new(conn)),
             data_dir,
@@ -276,16 +286,43 @@ impl Db {
         }))
     }
 
-    pub fn create_session(&self, tenant_id: &str, days: i64) -> Result<String> {
+    pub fn create_session(&self, tenant_id: &str, days: i64, renew_on_use: bool) -> Result<String> {
         let conn = self.conn.lock().map_err(|_| anyhow!("db lock"))?;
         let token = Uuid::new_v4().to_string();
         let now = Utc::now();
         let exp = now + chrono::Duration::days(days.max(1));
-        conn.execute(
-            "INSERT INTO sessions(token, tenant_id, created_at, expires_at) VALUES(?1,?2,?3,?4)",
-            params![token, tenant_id, now.to_rfc3339(), exp.to_rfc3339()],
+        let cap = (renew_on_use && days == REMEMBER_DAYS)
+            .then(|| (now + chrono::Duration::days(ABSOLUTE_DAYS)).to_rfc3339());
+        let count = conn.execute(
+            "INSERT INTO sessions(token, tenant_id, created_at, expires_at, renew_until)
+             SELECT ?1,id,?3,?4,?5 FROM tenants WHERE id=?2 AND status='active'",
+            params![token, tenant_id, now.to_rfc3339(), exp.to_rfc3339(), cap],
         )?;
+        if count != 1 { return Err(anyhow!("租户未启用")); }
         Ok(token)
+    }
+
+    /// First-party console only. Renew at most once per day of activity;
+    /// never resurrect a revoked/expired session or move its hard limit.
+    pub fn renew_console_session(&self, token: &str, now: chrono::DateTime<Utc>) -> Result<Option<i64>> {
+        let conn = self.conn.lock().map_err(|_| anyhow!("db lock"))?;
+        let row: Option<(String, String)> = conn.query_row(
+            "SELECT s.expires_at,s.renew_until FROM sessions s JOIN tenants t ON t.id=s.tenant_id
+             WHERE s.token=?1 AND t.status='active' AND s.renew_until IS NOT NULL",
+            params![token], |r| Ok((r.get(0)?, r.get(1)?)),
+        ).optional()?;
+        let Some((expires, cap)) = row else { return Ok(None) };
+        let previous = chrono::DateTime::parse_from_rfc3339(&expires)?.with_timezone(&Utc);
+        let limit = chrono::DateTime::parse_from_rfc3339(&cap)?.with_timezone(&Utc);
+        if now >= previous || now >= limit { return Ok(None); }
+        let next = (now + chrono::Duration::days(REMEMBER_DAYS)).min(limit);
+        if next - previous < chrono::Duration::days(1) { return Ok(None); }
+        let updated = conn.execute(
+            "UPDATE sessions SET expires_at=?1 WHERE token=?2 AND expires_at=?3 AND renew_until=?4
+             AND EXISTS (SELECT 1 FROM tenants t WHERE t.id=sessions.tenant_id AND t.status='active')",
+            params![next.to_rfc3339(), token, expires, cap],
+        )?;
+        Ok((updated == 1).then_some((next - now).num_seconds()))
     }
 
     pub fn get_session_tenant(&self, token: &str) -> Result<Option<Tenant>> {
@@ -295,7 +332,8 @@ impl Db {
             .query_row(
                 "SELECT t.id, t.username, t.display_name, t.role, t.status, t.created_at, t.updated_at
                  FROM sessions s JOIN tenants t ON t.id=s.tenant_id
-                 WHERE s.token=?1 AND s.expires_at > ?2 AND t.status='active'",
+                 WHERE s.token=?1 AND julianday(s.expires_at)>julianday(?2) AND t.status='active'
+                   AND (s.renew_until IS NULL OR julianday(s.renew_until)>julianday(?2))",
                 params![token, now],
                 |r| {
                     Ok(Tenant {
@@ -339,11 +377,16 @@ impl Db {
     }
 
     pub fn set_tenant_status(&self, tenant_id: &str, status: &str) -> Result<()> {
-        let conn = self.conn.lock().map_err(|_| anyhow!("db lock"))?;
+        let mut guard = self.conn.lock().map_err(|_| anyhow!("db lock"))?;
+        let conn = guard.transaction()?;
         conn.execute(
             "UPDATE tenants SET status=?1, updated_at=?2 WHERE id=?3",
             params![status, Utc::now().to_rfc3339(), tenant_id],
         )?;
+        if status == "disabled" {
+            conn.execute("DELETE FROM sessions WHERE tenant_id=?1", params![tenant_id])?;
+        }
+        conn.commit()?;
         Ok(())
     }
 

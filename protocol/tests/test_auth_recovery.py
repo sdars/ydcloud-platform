@@ -90,7 +90,8 @@ class AuthBoundaries(unittest.TestCase):
         self.transport.post.side_effect = [reply(DENIED), reply({"errorCode": 429, "state": "EXCEPTION"}),
             reply({**OK, "body": {"accessToken": "fresh"}}), reply(OK)]
         first = self.run_cmd(desktop=LIVE)["data"]
-        self.assertEqual(first["action"], "control_error")
+        self.assertEqual(first["action"], "ticket_pending")
+        self.assertEqual(first["auth_reason"], "unauthorized")
         self.assertEqual(first["ticket_result"], "rate_limited")
         self.assertFalse(first["password_recovery"])
         self.assertEqual(self.store.load_state("fixture").access_ticket, "ticket")
@@ -185,7 +186,7 @@ class AuthBoundaries(unittest.TestCase):
         throttled.headers = {"retry-after": "180"}
         self.transport.post.side_effect = [reply(DENIED), throttled]
         data = self.run_cmd()["data"]
-        self.assertEqual(data["action"], "control_error")
+        self.assertEqual(data["action"], "ticket_pending")
         self.assertEqual(data["ticket_result"], "rate_limited")
         self.assertIn(data["retry_after"], (179, 180))
         self.assertEqual(self.state.access_ticket, "ticket")
@@ -204,6 +205,65 @@ class AuthBoundaries(unittest.TestCase):
                 self.assertFalse(service.is_ok(response))
                 self.assertFalse(service.auth_denied(response))
                 self.assertEqual(response["errorCode"], status)
+
+    def test_existing_exchange_backoff_blocks_duplicate_interactive_login_after_restart(self):
+        self.transport.post.side_effect = [reply(DENIED), reply({"errorCode": 503})]
+        with patch.object(bridge.time, "time", return_value=1000):
+            self.assertEqual(self.run_cmd()["data"]["action"], "ticket_pending")
+        self.reload_login()
+        self.args.code_type = "login"
+        with patch.object(bridge.time, "time", return_value=1010):
+            status = self.run_cmd(bridge.cmd_status)["data"]["state"]
+            self.assertEqual(status["ticket_retry_at"], 1030)
+            self.assertTrue(status["has_ticket"])
+            self.assertFalse(status["has_token"] or status["auth_required"])
+            for command in [bridge.cmd_send_sms, bridge.cmd_sms_login, bridge.cmd_password_login,
+                            bridge.cmd_trust_device, bridge.cmd_two_factor]:
+                pending = self.run_cmd(command)["data"]
+                self.assertEqual((pending["action"], pending["retry_after"]), ("ticket_pending", 20))
+        self.assertEqual(self.paths, [service.GET_DEVICE_INFO_PATH, service.VERIFY_ACCESS_TICKET_PATH])
+
+    def test_interactive_transient_errors_cannot_replace_or_clear_preexisting_login(self):
+        self.state.last_connect_id = "registered"
+        self.state.token_received_at, self.state.ticket_received_at = 1000, 900
+        self.store.save_state("fixture", self.state)
+        before = self.state.to_json()
+        for cmd in [bridge.cmd_password_login, bridge.cmd_trust_device, bridge.cmd_sms_login, bridge.cmd_two_factor]:
+            for code in (408, 429, 500, 502, 503, 504):
+                self.transport.reset_mock()
+                self.transport.post.return_value = reply({**OK, "body": {"errorCode":code,"accessToken":"untrusted"}})
+                result = self.run_cmd(cmd)
+                self.assertFalse(result["ok"])
+                self.assertEqual(result["data"]["action"], "login_unconfirmed")
+                self.assertNotIn("untrusted", str(result))
+                self.assertEqual(self.transport.post.call_count, 1)
+                self.assertEqual(self.state.to_json(), before)
+                self.assertEqual(self.store.load_state("fixture").to_json(), before)
+
+    def test_explicit_denial_in_a_transient_envelope_must_still_pause(self):
+        self.transport.post.return_value = reply({"errorCode": 503, "body": {"code": 401}})
+        result = self.run_cmd(bridge.cmd_password_login)
+        self.assertFalse(result["ok"])
+        self.assertNotEqual(result["data"].get("action"), "login_unconfirmed")
+        self.assertTrue(self.state.auth_required)
+        self.assertFalse(self.state.access_token or self.state.access_ticket)
+
+    def test_current_cloud_login_is_confirmed_independently_of_desktop_start(self):
+        self.state.auth_refresh_pending = True
+        self.state.token_received_at, self.state.ticket_received_at = 1000, 900
+        self.transport.post.side_effect = [reply({**OK, "body": [{"machineId":"bound"}]}), reply(OK), reply(OK)]
+        with patch.object(bridge, "_fetch_csap", return_value={"session_params": {}}), patch.object(
+            bridge, "start_desktop_session", return_value={"ok": False, "message": "not ready"}
+        ), patch.object(bridge.time, "time", return_value=1200):
+            self.assertEqual(self.run_cmd()["data"]["action"], "connect_failed")
+            self.reload_login()
+            info = self.run_cmd(bridge.cmd_status)["data"]["state"]
+        self.assertFalse(info["login_pending"] or info["auth_required"])
+        self.assertTrue(info["has_token"] and info["has_ticket"])
+        self.assertEqual((info["token_age_sec"],info["ticket_age_sec"]), (200, 300))
+        self.assertNotIn("access_token", info)
+        self.assertNotIn("access_ticket", info)
+        self.assertNotIn(service.VERIFY_ACCESS_TICKET_PATH, self.paths)
 
     def test_device_info_and_ticket_denied_pause_without_registration_or_password_login(self):
         self.transport.post.side_effect = [reply(DENIED), reply(DENIED)]

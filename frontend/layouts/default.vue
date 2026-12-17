@@ -1,4 +1,6 @@
 <script setup lang="ts">
+import { noteInteraction } from '../lib/consoleSession'
+
 const route = useRoute()
 const router = useRouter()
 const auth = useAuth()
@@ -125,6 +127,8 @@ onMounted(() => {
   shellWindow.setSidebarCollapsed = (value: boolean) => setSidebarCollapsed(Boolean(value))
   shellWindow.__syncSidebarMotion = () => { void document.documentElement.offsetWidth }
   window.addEventListener('yd:unauthorized', handleUnauthorized)
+  document.addEventListener('pointerdown', noteInteraction, true)
+  document.addEventListener('keydown', noteInteraction, true)
   window.addEventListener('resize', syncViewport)
   window.addEventListener('keydown', handleGlobalKeydown)
   document.addEventListener('pointerdown', handleOutside)
@@ -133,6 +137,8 @@ onMounted(() => {
 
 onBeforeUnmount(() => {
   window.removeEventListener('yd:unauthorized', handleUnauthorized)
+  document.removeEventListener('pointerdown', noteInteraction, true)
+  document.removeEventListener('keydown', noteInteraction, true)
   window.removeEventListener('resize', syncViewport)
   window.removeEventListener('keydown', handleGlobalKeydown)
   document.removeEventListener('pointerdown', handleOutside)

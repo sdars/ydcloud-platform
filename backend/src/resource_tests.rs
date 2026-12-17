@@ -100,6 +100,142 @@ impl Drop for Fixture {
     }
 }
 
+#[test]
+fn rolling_console_session_requires_opt_in_and_obeys_absolute_expiry_and_revocation() {
+    let f = Fixture::new();
+    let a = f.account();
+    let db = &f.state.db;
+    let now = Utc::now();
+    let day = |n| now + chrono::Duration::days(n);
+    for (days, rolling) in [(1, false), (1, true), (30, false)] {
+        let fixed = db.create_session(&a.tenant_id, days, rolling).unwrap();
+        assert!(db.renew_console_session(&fixed, day(2)).unwrap().is_none());
+    }
+    let expired = db.create_session(&a.tenant_id, 30, true).unwrap();
+    assert_eq!(db.renew_console_session(&expired, day(31)).unwrap(), None);
+    let id = db.create_session(&a.tenant_id, 30, true).unwrap();
+    assert_eq!(db.renew_console_session(&id, day(0)).unwrap(), None);
+    for n in [8, 30, 52] {
+        assert_eq!(db.renew_console_session(&id, day(n)).unwrap(), Some(30 * 86400));
+        assert_eq!(db.renew_console_session(&id, day(n)).unwrap(), None);
+    }
+    assert_eq!(db.renew_console_session(&id, day(75)).unwrap(), Some(15 * 86400));
+    assert_eq!(db.renew_console_session(&id, day(91)).unwrap(), None);
+    db.delete_session(&id).unwrap();
+    assert!(db.renew_console_session(&id, day(3)).unwrap().is_none());
+    assert!(db.get_session_tenant(&id).unwrap().is_none());
+    let other = db.create_session(&a.tenant_id, 30, true).unwrap();
+    db.set_tenant_status(&a.tenant_id, "disabled").unwrap();
+    assert!(db.create_session(&a.tenant_id, 30, true).is_err());
+    db.set_tenant_status(&a.tenant_id, "active").unwrap();
+    assert!(db.renew_console_session(&other, day(2)).unwrap().is_none());
+    assert!(db.get_session_tenant(&other).unwrap().is_none());
+    assert!(f.lines("requests").is_empty());
+}
+
+#[test]
+fn foreground_hint_cannot_be_triggered_by_health_probes_or_api_tokens() {
+    let mut h = HeaderMap::new();
+    h.insert(header::COOKIE, "yd_session=fixture".parse().unwrap());
+    assert!(activity_cookie("/dashboard", &h).is_none());
+    h.insert("x-yd-activity", "foreground".parse().unwrap());
+    for path in ["/health", "/ready", "/auth/login", "/auth/logout"] {
+        assert!(activity_cookie(path, &h).is_none());
+    }
+    for path in ["/auth/me", "/accounts", "/accounts/fixture", "/dashboard", "/logs"] {
+        assert_eq!(activity_cookie(path, &h).as_deref(), Some("fixture"));
+    }
+    for (name, value) in [("sec-fetch-site", "cross-site"), ("authorization", "Bearer sample"),
+                          ("x-session-token", "sample")] {
+        let mut copy = h.clone();
+        copy.insert(name, value.parse().unwrap());
+        assert!(activity_cookie("/auth/me", &copy).is_none());
+    }
+}
+
+#[tokio::test]
+async fn nested_console_route_refreshes_browser_cookie_only_on_foreground_read() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let f = Fixture::new();
+    let a = f.account();
+    let s = &f.state;
+    let token = s.db.create_session(&a.tenant_id, 30, true).unwrap();
+    // Only the in-test SQLite fixture: model the passage of five days.
+    let conn = rusqlite::Connection::open(f.root.join("platform.db")).unwrap();
+    conn.execute("UPDATE sessions SET expires_at=?1", [(Utc::now() + chrono::Duration::days(25)).to_rfc3339()]).unwrap();
+    drop(conn);
+    let api = Router::new().route("/auth/me", get(api_me))
+        .layer(middleware::from_fn_with_state(s.clone(), console_session));
+    let app = Router::new().nest("/api", api).with_state(s.clone());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap(); });
+    let mut observations = vec![];
+    for active in [false, true, true] {
+        let mut sock = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let hint = if active { "X-YD-Activity: foreground\r\nSec-Fetch-Site: same-origin\r\n" } else { "" };
+        let request = format!("GET /api/auth/me HTTP/1.1\r\nHost: localhost\r\nCookie: yd_session={token}\r\n{hint}Connection: close\r\n\r\n");
+        sock.write_all(request.as_bytes()).await.unwrap();
+        let mut buf = String::new();
+        tokio::time::timeout(Duration::from_secs(3), sock.read_to_string(&mut buf)).await.unwrap().unwrap();
+        let response = buf.to_ascii_lowercase();
+        observations.push((response.starts_with("http/1.1 200"), response.contains("cache-control: private, no-store"),
+                           response.contains("set-cookie: yd_session=")));
+    }
+    server.abort();
+    let _ = server.await;
+    assert_eq!(observations, [(true,true,false), (true,true,true), (true,true,false)]);
+    assert!(f.lines("requests").is_empty());
+}
+
+#[tokio::test]
+async fn console_login_sets_http_only_cookie_and_logout_is_final() {
+    let f = Fixture::new();
+    let _a = f.account();
+    let s = &f.state;
+    let req = LoginReq { username: "test".into(), password: "test".into(), remember: Some(true), renew_on_use: true };
+    let res = api_login(State(s.clone()), Json(req)).await;
+    assert_eq!(res.status(), StatusCode::OK);
+    let cookie = res.headers()[header::SET_COOKIE].to_str().unwrap().to_owned();
+    assert!(cookie.contains("HttpOnly") && cookie.contains("SameSite=Lax") && cookie.contains("Max-Age=2592000"));
+    let body = axum::body::to_bytes(res.into_body(), 8192).await.unwrap();
+    let data: Value = serde_json::from_slice(&body).unwrap();
+    assert!(data["data"].get("token").is_none());
+    let mut h = HeaderMap::new();
+    h.insert(header::COOKIE, cookie.split(';').next().unwrap().parse().unwrap());
+    assert_eq!(api_me(State(s.clone()), h.clone()).await.status(), StatusCode::OK);
+    assert_eq!(api_logout(State(s.clone()), h.clone()).await.status(), StatusCode::OK);
+    let denied = api_me(State(s.clone()), h).await;
+    assert_eq!(denied.status(), StatusCode::UNAUTHORIZED);
+    let body = axum::body::to_bytes(denied.into_body(), 4096).await.unwrap();
+    let data: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(data["code"], "session_invalid");
+    assert!(f.lines("requests").is_empty());
+}
+
+#[tokio::test]
+async fn manual_login_outage_preserves_state_and_next_deadline() {
+    let f = Fixture::new();
+    let a = f.account();
+    let s = &f.state;
+    let mut schedule = s.schedule.lock().await;
+    let deadline = Instant::now() + Duration::from_secs(10000);
+    schedule.insert(a.id.clone(), NextRun { at: deadline, failures: 2 });
+    for action in ["password_login", "sms_login", "trust_device", "two_factor"] {
+        let failure = bridge_result(false, json!({"action":"login_unconfirmed","control_ok":false}));
+        let result = finish_login(s, &a, action, failure).await;
+        assert_eq!(login_reply(s, &mut schedule, result, false).status(), StatusCode::BAD_GATEWAY);
+        assert_eq!(schedule[&a.id].at, deadline);
+        assert_eq!(schedule[&a.id].failures, 2);
+        assert_eq!(s.db.get_cloud_account(&a.id).unwrap().unwrap().status, a.status);
+    }
+    let waiting = sync_discovery(s, &a, &bridge_result(false, pending_exchange())).unwrap();
+    assert_eq!(waiting.status, "ticket_pending");
+    schedule_exchange(s, &mut schedule, &waiting, 7200);
+    assert_eq!(schedule[&a.id].at, deadline);
+    assert!(f.lines("requests").is_empty());
+}
+
 #[tokio::test]
 async fn scheduled_and_manual_ticks_share_one_deadline_and_one_worker() {
     let f = Fixture::new();
@@ -338,7 +474,7 @@ async fn manual_shutdown_disarms_boot_before_a_lost_reply() {
     let a = f.account();
     let s = &f.state;
     let mut headers = HeaderMap::new();
-    let session = s.db.create_session(&a.tenant_id, 1).unwrap();
+    let session = s.db.create_session(&a.tenant_id, 1, false).unwrap();
     headers.insert("x-session-token", session.parse().unwrap());
     for (machine, status) in [("old", StatusCode::CONFLICT), ("machine", StatusCode::OK)] {
         let req = serde_json::from_value(json!({"machine_id":machine,"enabled":true})).unwrap();
@@ -364,7 +500,7 @@ async fn stale_power_confirmation_cannot_authorize_or_operate_a_new_target() {
     let a = f.account();
     let s = &f.state;
     let mut headers = HeaderMap::new();
-    let session = s.db.create_session(&a.tenant_id, 1).unwrap();
+    let session = s.db.create_session(&a.tenant_id, 1, false).unwrap();
     headers.insert("x-session-token", session.parse().unwrap());
     let mut snapshot = json!({"machine_id":"machine","instance_id":"","resource_pool_uid":""});
     let updated = s.db.update_cloud_account(&a.id, None, None, None, None, None,
@@ -406,7 +542,7 @@ async fn boot_request_is_not_online_and_the_scheduler_reuses_its_existing_worker
     let s = &f.state;
     s.db.set_auto_power_on(&a.id, "machine", true).unwrap();
     let mut headers = HeaderMap::new();
-    let session = s.db.create_session(&a.tenant_id, 1).unwrap();
+    let session = s.db.create_session(&a.tenant_id, 1, false).unwrap();
     headers.insert("x-session-token", session.parse().unwrap());
     let boot = json!({"ok":false,"data":{"action":"power_starting","auto_power_on":"accepted","retry_after":30}});
     fs::write(f.root.join("reply"), format!("{boot}\n")).unwrap();
@@ -515,7 +651,7 @@ async fn verified_login_returns_accepted_and_only_enabled_accounts_are_scheduled
     let a = f.account();
     let s = &f.state;
     let mut headers = HeaderMap::new();
-    let session = s.db.create_session(&a.tenant_id, 1).unwrap();
+    let session = s.db.create_session(&a.tenant_id, 1, false).unwrap();
     headers.insert("x-session-token", session.parse().unwrap());
     for enabled in [true, false] {
         let r = api_enable(State(s.clone()), headers.clone(), Path(a.id.clone()), Json(json!({"enabled":enabled}))).await;
@@ -582,7 +718,7 @@ async fn manual_tick_reports_a_wait_not_a_connection_and_stops_on_rejection() {
     let a = f.account();
     let s = &f.state;
     let mut headers = HeaderMap::new();
-    let session = s.db.create_session(&a.tenant_id, 1).unwrap();
+    let session = s.db.create_session(&a.tenant_id, 1, false).unwrap();
     headers.insert("x-session-token", session.parse().unwrap());
     let reply = json!({"ok":false, "data":pending_exchange()});
     fs::write(f.root.join("reply"), format!("{reply}\n")).unwrap();

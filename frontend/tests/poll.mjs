@@ -2,6 +2,7 @@
 import assert from 'node:assert/strict'
 import { usePoll } from '../composables/usePoll.ts'
 import { useFormatters } from '../composables/useFormatters.ts'
+import { changeSession, sessionGeneration, sessionRejected, noteInteraction, takeActivityHint } from '../lib/consoleSession.ts'
 
 const fmt = useFormatters()
 for (const status of ['power_unconfirmed', 'ticket_pending', 'auth_expired', 'auth_required', 'need_trust', 'need_sms', 'powered_off', 'machine_missing', 'control_error']) {
@@ -38,6 +39,19 @@ const auth = fmt.detailRows({ auth_reason: 'token_invalid', ticket_result: 'unau
 assert.deepEqual(auth.map(item => item.value), ['访问凭据失效', '云端拒绝（401，未说明原因）', '27 小时 17 分钟'])
 assert.deepEqual(fmt.detailRows({ auth_reason: 'private', ticket_result: 'private', token_age_sec: 'private', accessToken: 'private' }), [])
 
+assert.equal(fmt.cloudLoginState('control_error', { has_token: true }), '保留登录凭据，上报暂不可用')
+assert.equal(fmt.cloudLoginState('powered_off', { has_token: true }), '已取得登录凭据')
+assert.equal(fmt.cloudLoginState('online', null), '暂时无法读取登录状态')
+assert.equal(fmt.cloudLoginState('online', { auth_required: true }), '需要登录或验证')
+assert.equal(fmt.cloudLoginState('control_error', { ticket_retry_at: 123 }), '等待换取访问凭据')
+assert.equal(sessionRejected(401, { ok: false, code: 'session_invalid' }), true)
+assert.equal(sessionRejected(401, { ok: false, message: '会话已失效' }), true)
+assert.equal(sessionRejected(401, { ok: false, message: '用户名或密码错误' }), false)
+assert.equal(sessionRejected(401, '<html>gateway</html>'), false)
+for (const code of [0, 403, 429, 502, 503]) {
+  assert.equal(sessionRejected(code, { ok: false, code: 'session_invalid' }), false)
+}
+
 let mount, unmount, callback, delay, release
 let calls = 0
 globalThis.onMounted = fn => { mount = fn }
@@ -48,6 +62,22 @@ document.visibilityState = 'visible'
 Object.defineProperty(globalThis, 'navigator', { value: { onLine: true }, configurable: true })
 globalThis.setTimeout = (fn, ms) => { callback = fn; delay = ms; return 1 }
 globalThis.clearTimeout = () => { callback = undefined }
+
+const generation = sessionGeneration()
+noteInteraction({ isTrusted: false })
+assert.equal(takeActivityHint(Date.now(), true), false)
+noteInteraction({ isTrusted: true })
+assert.equal(takeActivityHint(Date.now(), false), false)
+assert.equal(takeActivityHint(Date.now(), true), true)
+assert.equal(takeActivityHint(Date.now(), true), false)
+noteInteraction({ isTrusted: true })
+assert.equal(takeActivityHint(Date.now(), true), false)
+changeSession()
+assert.notEqual(sessionGeneration(), generation)
+assert.equal(takeActivityHint(Date.now(), true), false)
+noteInteraction({ isTrusted: true })
+assert.equal(takeActivityHint(Date.now() + 61_000, true), false)
+assert.equal(callback, undefined)
 
 usePoll(() => {
   calls++
