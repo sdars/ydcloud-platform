@@ -207,6 +207,7 @@ class AuthBoundaries(unittest.TestCase):
                 self.assertEqual(response["errorCode"], status)
 
     def test_existing_exchange_backoff_blocks_duplicate_interactive_login_after_restart(self):
+        bridge.save_all(self.store, "fixture", self.account, self.device, self.state)
         self.transport.post.side_effect = [reply(DENIED), reply({"errorCode": 503})]
         with patch.object(bridge.time, "time", return_value=1000):
             self.assertEqual(self.run_cmd()["data"]["action"], "ticket_pending")
