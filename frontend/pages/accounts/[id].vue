@@ -48,7 +48,7 @@ const logDrawerOpen = ref(false)
 const selectedLog = ref<JobLog | null>(null)
 const menuOpen = ref(false)
 const menuRoot = ref<HTMLElement | null>(null)
-const pendingConfirm = ref<{ key: ConfirmKey; machine?: string | null; title: string; message: string; label: string } | null>(null)
+const pendingConfirm = ref<{ key: ConfirmKey; accountId: string; target: ReturnType<typeof operationTarget>; title: string; message: string; label: string } | null>(null)
 const confirmBusy = ref(false)
 
 const tabs: Array<{ key: TabKey; label: string; icon: string }> = [
@@ -274,7 +274,16 @@ async function handleMachineSelected() {
   await refreshAll(false)
 }
 
+function operationTarget(current: CloudAccount) {
+  return {
+    machine_id: current.machine_id ?? '',
+    instance_id: current.instance_id ?? '',
+    resource_pool_uid: current.resource_pool_uid ?? ''
+  }
+}
+
 function askConfirmation(key: ConfirmKey) {
+  if (!account.value) return
   menuOpen.value = false
   const map: Record<ConfirmKey, { title: string; message: string; label: string }> = {
     enableBoot: { title: '允许自动开机？', message: '守护开启时，云端确认该桌面已关机就会尝试开机，可能产生费用。通过其他客户端关机也可能被唤醒。平台内手动关机会取消此设置。', label: '允许自动开机' },
@@ -285,12 +294,17 @@ function askConfirmation(key: ConfirmKey) {
     restart: { title: '确认重启云桌面', message: '重启会中断当前桌面会话与运行中的任务，随后由云端重新启动实例。', label: '确认重启' },
     reload: { title: '确认系统重装', message: '系统重装会重建云桌面系统环境，本机数据可能被清除且无法撤销。请确认已完成必要备份。', label: '确认重装' }
   }
-  pendingConfirm.value = { key, machine: account.value?.machine_id, ...map[key] }
+  pendingConfirm.value = { key, accountId: account.value.id, target: operationTarget(account.value), ...map[key] }
 }
 
 async function executeConfirmed() {
   if (!account.value || !pendingConfirm.value || confirmBusy.value) return
-  const key = pendingConfirm.value.key
+  const { key, target, accountId: originalId } = pendingConfirm.value
+  if (originalId !== account.value.id || originalId !== accountId.value) {
+    pendingConfirm.value = null
+    toast.error('账号已变化', '请重新确认操作目标。')
+    return
+  }
   confirmBusy.value = true
   try {
     if (key === 'delete') {
@@ -302,7 +316,7 @@ async function executeConfirmed() {
     }
     if (key === 'enableBoot' || key === 'disableBoot') {
       const updated = await request<CloudAccount>(`/api/accounts/${account.value.id}/auto-power-on`, {
-        method: 'POST', body: { machine_id: pendingConfirm.value.machine, enabled: key === 'enableBoot' }
+        method: 'POST', body: { ...target, enabled: key === 'enableBoot' }
       })
       if (detail.value) detail.value.account = updated
       toast.success(updated.auto_power_on ? '已开启自动开机' : '已关闭自动开机', updated.enabled ? '' : '守护停用期间不会自动开机')
@@ -311,14 +325,14 @@ async function executeConfirmed() {
       if (detail.value) detail.value.account = updated
       toast.success('守护已停用')
     } else {
-      await request<unknown>(`/api/accounts/${account.value.id}/operate`, { method: 'POST', body: { operate: key } })
+      await request<unknown>(`/api/accounts/${account.value.id}/operate`, { method: 'POST', body: { operate: key, target } })
       toast.success('设备操作已执行', operationLabel(key))
       await refreshAll(false)
     }
     pendingConfirm.value = null
   } catch (error: unknown) {
     toast.error('操作未完成', error instanceof Error ? error.message : '请稍后重试')
-    if (key === 'shutdown' || key === 'enableBoot' || key === 'disableBoot') {
+    if (key !== 'delete' && key !== 'disable') {
       pendingConfirm.value = null
       await load(false)
     }
@@ -357,7 +371,7 @@ async function runOperation(operation: OperationKey) {
   }
   setBusy(`operate:${operation}`)
   try {
-    await request<unknown>(`/api/accounts/${account.value.id}/operate`, { method: 'POST', body: { operate: operation } })
+    await request<unknown>(`/api/accounts/${account.value.id}/operate`, { method: 'POST', body: { operate: operation, target: operationTarget(account.value) } })
     if (operation === 'available') toast.info('已请求开机', '请等待云端确认桌面就绪。')
     else toast.success('设备操作已执行', operationLabel(operation))
     await refreshAll(false)

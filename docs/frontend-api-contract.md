@@ -131,8 +131,8 @@ the account runtime directory. The UI must require explicit confirmation.
 | POST | `/api/accounts/:id/two-factor` | `{code,password?,mobile?}` | `CloudAccount` |
 | POST | `/api/accounts/:id/discover` | none | `{machines,selected}` |
 | POST | `/api/accounts/:id/select-machine` | `{machine_id,machine_name?,instance_id?,resource_pool_uid?}` | selected machine object |
-| POST | `/api/accounts/:id/auto-power-on` | `{machine_id,enabled:boolean}` | updated `CloudAccount`, HTTP 409 on stale binding or unsupported target |
-| POST | `/api/accounts/:id/operate` | `{operate}` | protocol data |
+| POST | `/api/accounts/:id/auto-power-on` | `{machine_id,instance_id?,resource_pool_uid?,enabled:boolean}` | updated `CloudAccount`, HTTP 409 on stale binding or unsupported target |
+| POST | `/api/accounts/:id/operate` | `{operate,target?:{machine_id,instance_id?,resource_pool_uid?}}` | protocol data, HTTP 409 on stale target |
 | POST | `/api/accounts/:id/connect-now` | none | updated `CloudAccount` |
 | POST | `/api/accounts/:id/enable` | `{enabled:boolean}` | updated `CloudAccount` |
 
@@ -143,7 +143,9 @@ relevant types for the current authentication stage.
 
 Supported machine operations are `available`, `shutdown`, `restart`, `reload`,
 `connect`, `checkDetail` and `practicalFunction`. Destructive actions require a
-second confirmation in the UI.
+second confirmation in the UI. The console snapshots the target at confirmation time,
+sending absent instance and pool as empty strings. These fields are preconditions,
+never overrides. A stale confirmation cannot change the power policy or issue a command.
 
 ### Administration
 

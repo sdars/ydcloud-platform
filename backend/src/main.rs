@@ -191,14 +191,33 @@ struct SelectMachineReq {
 }
 
 #[derive(Deserialize)]
-struct AutoPowerReq {
+struct TargetSnapshot {
     machine_id: String,
+    instance_id: Option<String>,
+    resource_pool_uid: Option<String>,
+}
+
+impl TargetSnapshot {
+    // The UI captures these values when the confirmation opens. A snapshot
+    // is a precondition only; never use client-supplied IDs for dispatch.
+    fn matches(&self, account: &CloudAccount) -> bool {
+        !self.machine_id.trim().is_empty() && account.machine_id.as_deref() == Some(self.machine_id.as_str())
+            && self.instance_id.as_deref().is_none_or(|v| v == account.instance_id.as_deref().unwrap_or_default())
+            && self.resource_pool_uid.as_deref().is_none_or(|v| v == account.resource_pool_uid.as_deref().unwrap_or_default())
+    }
+}
+
+#[derive(Deserialize)]
+struct AutoPowerReq {
+    #[serde(flatten)]
+    target: TargetSnapshot,
     enabled: bool,
 }
 
 #[derive(Deserialize)]
 struct OperateReq {
     operate: String,
+    target: Option<TargetSnapshot>,
 }
 
 #[derive(Deserialize)]
@@ -982,10 +1001,10 @@ async fn api_auto_power_on(
         Err(e) => return err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
     };
     if let Err(e) = ensure_account_access(&user, &account) { return e; }
-    if req.machine_id.trim().is_empty() || account.machine_id.as_deref() != Some(req.machine_id.as_str()) {
+    if !req.target.matches(&account) {
         return err(StatusCode::CONFLICT, "绑定桌面已变化，请刷新后确认目标");
     }
-    let updated = match state.db.set_auto_power_on(&id, &req.machine_id, req.enabled) {
+    let updated = match state.db.set_auto_power_on(&id, &req.target.machine_id, req.enabled) {
         Ok(a) => a,
         Err(e) => return err(StatusCode::CONFLICT, e.to_string()),
     };
@@ -1023,6 +1042,9 @@ async fn api_operate(
     if account.status == "ticket_pending" {
         return err(StatusCode::CONFLICT, "登录尚未完成，请等待守护重试或稍后重新发现云桌面");
     }
+    if req.target.as_ref().is_some_and(|target| !target.matches(&account)) {
+        return err(StatusCode::CONFLICT, "绑定桌面已变化，请刷新后确认目标");
+    }
     // Persist the operator’s intent before sending: even a lost shutdown
     // acknowledgement must not cause the scheduler to boot the machine.
     if manual_shutdown(&req.operate) {
@@ -1035,7 +1057,7 @@ async fn api_operate(
         }
     }
     let runtime = state.db.account_runtime_dir(&id);
-    match state.bridge.operate(&runtime, &id, &req.operate).await {
+    match state.bridge.operate(&runtime, &account, &req.operate).await {
         Ok(res) => {
             let _ = state.db.add_job_log(&account.tenant_id, &id, "operate", res.ok, &res.message, res.data.clone());
             if !res.ok && matches!(res.data["action"].as_str(), Some("auth_required" | "auth_renewed")) {

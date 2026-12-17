@@ -310,10 +310,8 @@ impl ProtocolBridge {
         self.run(runtime_dir, account_id, "select-machine", &refs, None).await
     }
 
-    pub async fn operate(&self, runtime_dir: &Path, account_id: &str, operate: &str) -> Result<BridgeResult> {
-        let owned = vec![account_id.to_string(), "--operate".into(), operate.to_string()];
-        let refs: Vec<&str> = owned.iter().map(|s| s.as_str()).collect();
-        self.run(runtime_dir, account_id, "operate", &refs, None).await
+    pub async fn operate(&self, runtime_dir: &Path, account: &CloudAccount, operate: &str) -> Result<BridgeResult> {
+        self.account_request("operate", runtime_dir, account, Some(operate)).await
     }
 
     pub async fn status(&self, runtime_dir: &Path, account_id: &str) -> Result<BridgeResult> {
@@ -323,7 +321,7 @@ impl ProtocolBridge {
     }
 
     pub async fn update_account(&self, runtime_dir: &Path, account: &CloudAccount) -> Result<BridgeResult> {
-        self.account_request("update-account", runtime_dir, account).await
+        self.account_request("update-account", runtime_dir, account, None).await
     }
 
     pub async fn stop_session(&self, runtime_dir: &Path, account_id: &str) -> Result<BridgeResult> {
@@ -341,12 +339,12 @@ impl ProtocolBridge {
     }
 
     pub async fn keepalive_tick(&self, runtime_dir: &Path, account: &CloudAccount) -> Result<BridgeResult> {
-        self.account_request("keepalive-tick", runtime_dir, account).await
+        self.account_request("keepalive-tick", runtime_dir, account, None).await
     }
 
-    async fn account_request(&self, command: &str, runtime_dir: &Path, account: &CloudAccount) -> Result<BridgeResult> {
+    async fn account_request(&self, command: &str, runtime_dir: &Path, account: &CloudAccount, operate: Option<&str>) -> Result<BridgeResult> {
         let day = chrono::Local::now().format("%Y-%m-%d").to_string();
-        self.request(json!({
+        let mut request = json!({
             "command": command, "runtime": runtime_dir, "account_id": account.id,
             "log_dir": self.log_root.join(day).join(&account.id),
             "settings": {
@@ -358,7 +356,9 @@ impl ProtocolBridge {
                 "machine_id": account.machine_id, "machine_name": account.machine_name,
                 "instance_id": account.instance_id, "resource_pool_uid": account.resource_pool_uid
             }
-        })).await
+        });
+        if let Some(op) = operate { request["operate"] = json!(op); }
+        self.request(request).await
     }
 
     pub async fn logout(&self, runtime_dir: &Path, account_id: &str) -> Result<BridgeResult> {

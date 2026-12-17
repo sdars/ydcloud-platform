@@ -27,6 +27,8 @@ from ydcloudpc.scheduler import CloudPcRunner, RunnerProtocolError
 DENIED = {"state": "EXCEPTION", "errorCode": "401"}
 OK = {"state": "OK", "errorCode": 200}
 LIVE = {"connected": True, "auth_complete": True}
+READY = {**LIVE, "auth_stage": "holding", "agent_logon_state": 1, "main_linked": True,
+         "ticket_ok": True, "main_init_seen": True, "channels_list_seen": True}
 
 
 def reply(data):
@@ -425,6 +427,7 @@ class AuthBoundaries(unittest.TestCase):
     def test_no_power_command_from_ambiguous_denied_transitional_or_unbound_data(self):
         row = self.set_boot_policy()
         for body in [[row, row], [{**row, "instanceId": "different"}], [{**row, "machineId": "other"}],
+                     [{**row, "resourcePoolUid": "new-pool"}], [{**row, "resourcePoolId": "new-pool"}],
                      [{**row, "machineStatus": "available"}], [{**row, "resourceStatus": "onShutdown"}],
                      [{**row, "resourceStatus": "onRestart"}],
                      [{"machineId": "bound", "instanceId": "one", "status": "shutdown"}],
@@ -473,6 +476,35 @@ class AuthBoundaries(unittest.TestCase):
                 self.assertEqual(self.paths.count(service.RESOURCE_OPERATE_PATH), 1)
                 self.assertEqual(self.state.desktop_restart_count, 0)
 
+    def test_power_rejection_inside_success_envelope_is_not_an_acknowledgement(self):
+        row = self.set_boot_policy()
+        for body in (False, {"success": False}, {"success": "false"}, {"state": "FAILED"}):
+            with self.subTest(body=body):
+                self.state.power_result = ""
+                self.state.power_attempt_at = 0
+                self.transport.post.side_effect = [reply({**OK, "body": [row]}), reply({**OK, "body": body})]
+                result = self.run_cmd()
+                self.assertEqual(result["data"]["auto_power_on"], "refused")
+                self.assertEqual(self.store.load_state("fixture").power_result, "refused")
+                self.args.operate = "available"
+                self.state.power_attempt_at = 0
+                self.transport.post.side_effect = [reply({**OK, "body": body})]
+                self.assertFalse(self.run_cmd(bridge.cmd_operate)["ok"])
+                self.assertEqual(self.store.load_state("fixture").power_result, "refused")
+
+    def test_partial_guest_or_unconfirmed_report_does_not_rearm_power(self):
+        self.state.power_target = "bound"
+        self.state.power_result = "accepted"
+        self.state.last_connect_id = "existing"
+        for flag in ("connected", "main_linked", "ticket_ok", "main_init_seen", "agent_logon_state", "channels_list_seen"):
+            bridge._mark_desktop_success(self.state, "bound", {**READY, flag: False}, True)
+            self.assertEqual(self.state.power_result, "accepted")
+        bridge._mark_desktop_success(self.state, "bound", READY, False)
+        bridge._mark_desktop_success(self.state, "other", READY, True)
+        self.assertEqual(self.state.power_result, "accepted")
+        bridge._mark_desktop_success(self.state, "bound", READY, True)
+        self.assertEqual(self.state.power_result, "")
+
     def test_only_live_registration_rearms_boot_and_cooldown_limits_flapping(self):
         row = self.set_boot_policy(mode="periodic")
         off = reply({**OK, "body": [row]})
@@ -481,7 +513,7 @@ class AuthBoundaries(unittest.TestCase):
             self.assertEqual(self.run_cmd()["data"]["auto_power_on"], "accepted")
         self.state.last_connect_id = "existing"
         with patch.object(bridge.time, "time", return_value=1060):
-            self.assertTrue(self.run_cmd(desktop=LIVE)["ok"])
+            self.assertTrue(self.run_cmd(desktop=READY)["ok"])
         self.reload_login()
         with patch.object(bridge.time, "time", return_value=1120):
             data = self.run_cmd()["data"]
@@ -684,6 +716,38 @@ class AuthBoundaries(unittest.TestCase):
         self.assertEqual(self.state.desktop_fail_streak, 1)
         self.assertEqual(self.run_cmd()["data"]["action"], "recovery_backoff")
         self.assertNotIn(builders.MACHINE_CONNECT_PATH, self.paths)
+
+    def test_failed_cold_start_schedules_the_later_of_backoff_and_holder_release(self):
+        path = self.root / "desktop_holder"
+        path.mkdir()
+        marker = path / "reconnect_marker.json"
+
+        def fail(*_args):
+            marker.touch()
+            return {"ok": False, "message": "桌面主通道建立出错"}
+
+        for mode, streak, delay in [("periodic", 0, 150), ("persistent", 3, 240)]:
+            with self.subTest(mode=mode):
+                marker.unlink(missing_ok=True)
+                self.set_boot_policy(mode=mode)
+                self.state.desktop_fail_streak = streak
+                self.state.desktop_retry_at = 0
+                self.transport.reset_mock()
+                self.transport.post.side_effect = [reply({**OK, "body": [{"machineId": "bound"}]}), reply(OK), reply(OK)]
+                with patch.object(bridge, "_fetch_csap", return_value={"session_params": {}}), patch.object(
+                    bridge, "start_desktop_session", side_effect=fail
+                ), patch.object(bridge.time, "time", return_value=1000), patch.object(
+                    bridge, "_read_reconnect_marker", return_value={"at": 1000, "forced_kill": True}
+                ):
+                    result = self.run_cmd()["data"]
+                    self.assertEqual(result["action"], "connect_failed")
+                    self.assertEqual(result["retry_after"], delay)
+                    self.assertEqual(result["failure"]["retry_after"], delay)
+                    self.reload_login()
+                    self.assertEqual(self.state.desktop_retry_at, 1000 + delay)
+                    self.assertEqual(self.run_cmd()["data"]["retry_after"], delay)
+                    self.assertEqual(len(self.paths), 3)
+                    self.assertNotIn(service.RESOURCE_OPERATE_PATH, self.paths)
 
     def test_settle_marker_defers_without_network_or_blocking_worker(self):
         self.assert_settling()

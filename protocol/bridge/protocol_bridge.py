@@ -50,7 +50,8 @@ from ydcloudpc.recovery import (
 from ydcloudpc.scheduler import CloudPcRunner
 from ydcloudpc.service import (
     AuthenticationRequired, CloudPcProtocolClient, DesktopUnavailable, ProtocolError,
-    check_desktop_ready, confirmed_off, is_ok, require_authorized, response_error_code, response_message, selected_machine,
+    check_desktop_ready, confirmed_off, is_ok, power_response_ok, require_authorized, response_error_code,
+    response_message, selected_machine,
 )
 
 
@@ -399,15 +400,25 @@ def _desktop_failure_reason(desktop: Any, status: dict[str, Any] | None) -> str:
     return str(redact(" ".join(reason.split())))[:300]
 
 
-def _mark_desktop_success(state: SessionState, machine_id: str | None) -> None:
-    # A real live holder + registration ends an outage. A transient status
-    # change, login or new worker alone must never re-arm a power command.
-    if machine_id and state.power_target == machine_id:
+def _mark_desktop_success(state: SessionState, machine_id: str | None, desktop: dict, control_ok: bool) -> None:
+    # A registration can outlive the guest. Only a confirmed report on a
+    # fully initialized desktop may arm another automatic power operation.
+    if (state.power_result and machine_id and state.power_target == machine_id and state.last_connect_id
+            and control_ok and desktop.get("auth_stage") == "holding" and desktop.get("agent_logon_state") == 1
+            and all(desktop.get(k) is True for k in ("connected", "main_linked", "ticket_ok",
+                                                    "main_init_seen", "channels_list_seen"))
+            and not (desktop.get("tls_stream_desync") or desktop.get("close_reason"))):
         state.power_result = ""
     state.desktop_fail_streak = 0
     state.desktop_retry_at = 0.0
     state.desktop_last_failure_kind = ""
     state.desktop_last_error = ""
+
+
+def _settle_delay(args: argparse.Namespace, now: float) -> int:
+    if not (Path(args.runtime) / "desktop_holder" / "reconnect_marker.json").is_file():
+        return 0
+    return math.ceil(_reconnect_settle_seconds(_read_reconnect_marker(args.account_id), now))
 
 
 def _record_desktop_failure(
@@ -416,6 +427,8 @@ def _record_desktop_failure(
     status: dict[str, Any] | None,
     fallback: str,
     now: float,
+    *,
+    args: argparse.Namespace | None = None,
 ) -> dict[str, Any]:
     effective_status = status if isinstance(status, dict) and status else {}
     if not effective_status and isinstance(desktop, dict) and isinstance(desktop.get("status"), dict):
@@ -431,6 +444,10 @@ def _record_desktop_failure(
         base=base_delay,
         cap=_env_int("YD_DATAPLANE_BACKOFF_MAX", 600, low=30, high=3600),
     )
+    # A failed holder normally writes its teardown marker before returning.
+    # Do not wake a fresh worker just to learn the guest is still settling.
+    if args is not None:
+        delay = max(delay, _settle_delay(args, now))
     state.desktop_fail_streak = streak
     state.desktop_retry_at = float(now + delay)
     state.desktop_last_failure_at = float(now)
@@ -654,13 +671,12 @@ def cmd_select_machine(args: argparse.Namespace) -> None:
     store = ConfigStore(args.runtime)
     account = store.load_account(args.account_id)
     if args.machine_id:
+        # The control plane sends a complete replacement, including empty
+        # strings. Never carry an old pool or instance over to a new target.
         account.machine_id = args.machine_id
-    if args.machine_name:
-        account.machine_name = args.machine_name
-    if args.instance_id:
-        account.instance_id = args.instance_id
-    if args.resource_pool_uid:
-        account.resource_pool_uid = args.resource_pool_uid
+        account.machine_name = args.machine_name or None
+        account.instance_id = args.instance_id or None
+        account.resource_pool_uid = args.resource_pool_uid or None
     store.save_account(account)
     out(True, {"machine_id": account.machine_id, "machine_name": account.machine_name,
                "instance_id": account.instance_id, "resource_pool_uid": account.resource_pool_uid})
@@ -697,7 +713,7 @@ def _auto_boot(store, client, device_info) -> tuple[str, int, str, str]:
         require_authorized(response)
     except (ProtocolError, RequestException, TimeoutError, ConnectionError, ValueError, OSError):
         return "power_unconfirmed", 300, "unconfirmed", "开机结果未确认，仅复查状态，不重复下发"
-    if not is_ok(response) or response.get("success") is False:
+    if not power_response_ok(response):
         state.power_result = "refused"
         return "power_unconfirmed", 300, "refused", "云端未确认受理开机，请检查资源权限或状态"
     state.power_result = "accepted"
@@ -706,7 +722,11 @@ def _auto_boot(store, client, device_info) -> tuple[str, int, str, str]:
 
 def cmd_operate(args: argparse.Namespace) -> None:
     store, client, account, device, state, _ = build_client(args)
+    apply_settings(account, args)
     op = normalize_machine_operate(args.operate)
+    if not op or not (account.machine_id or account.resource_pool_uid):
+        out(False, {"operate": op}, "请先确认操作和目标桌面")
+        return
     try:
         _require_session(store, client, args)
         if op == "available" and account.machine_id:
@@ -717,15 +737,17 @@ def cmd_operate(args: argparse.Namespace) -> None:
             _begin_boot(store, account, state)
         resp = client.resource_operate(op)
         require_authorized(resp)
+        accepted = power_response_ok(resp)
         if op == "available" and account.machine_id:
-            state.power_result = "accepted" if is_ok(resp) else "refused"
+            state.power_result = "accepted" if accepted else "refused"
     except AuthenticationRequired as exc:
         _auth_failure(store, client, args, exc)
         return
-    if is_ok(resp):
+    if accepted:
         state.auth_refresh_pending = False
     store.save_state(args.account_id, state)
-    out(is_ok(resp), {"operate": op}, str(redact(response_message(resp)))[:200])
+    message = str(redact(response_message(resp)))[:200] if accepted else "云端未确认受理设备操作"
+    out(accepted, {"operate": op}, message)
 
 
 def cmd_status(args: argparse.Namespace) -> None:
@@ -905,12 +927,13 @@ def cmd_keepalive_tick(args: argparse.Namespace) -> None:
         # process restarts and is honoured even when the Rust scheduler wakes us
         # early.
         retry_at = float(getattr(state, "desktop_retry_at", 0.0) or 0.0)
+        settle = 0 if live_before else _settle_delay(args, now)
         # Recovery deadlines are protocol safety state, not a mode preference.
         # Periodic tenants must obey them too; otherwise an interval of a few
         # seconds can recreate the same CAG/TLS reconnect storm that persistent
         # mode is explicitly protected from.
         if not live_before and retry_at > now:
-            retry_after = max(1, min(3600, math.ceil(retry_at - now)))
+            retry_after = max(1, min(3600, math.ceil(retry_at - now)), settle)
             if _already_waiting(client, wait=retry_after):
                 return
             out(False, {
@@ -924,16 +947,13 @@ def cmd_keepalive_tick(args: argparse.Namespace) -> None:
             }, f"desktop recovery backoff: retry in {retry_after}s")
             return
 
-        if not live_before and (Path(args.runtime) / "desktop_holder" / "reconnect_marker.json").is_file():
-            # Keep the shared worker free during the mandatory guest teardown.
-            delay = math.ceil(_reconnect_settle_seconds(_read_reconnect_marker(args.account_id), now))
-            if delay > 0:
-                if _already_waiting(client, wait=delay):
-                    return
-                out(False, {"action": "settling", "retry_after": delay, "connect_id": state.last_connect_id,
-                            **_close_evidence(args.runtime)},
-                    f"上次连接正在释放，{delay} 秒后重试")
+        if settle > 0:
+            if _already_waiting(client, wait=settle):
                 return
+            out(False, {"action": "settling", "retry_after": settle, "connect_id": state.last_connect_id,
+                        **_close_evidence(args.runtime)},
+                f"上次连接正在释放，{settle} 秒后重试")
+            return
 
         if state.auth_required or not (state.access_token or state.access_ticket):
             save_all(store, args.account_id, account, device, state)
@@ -982,7 +1002,7 @@ def cmd_keepalive_tick(args: argparse.Namespace) -> None:
                 )
                 # The live CAG holder is authoritative.  A CEM reporting
                 # outage must not tear down a healthy desktop.
-                _mark_desktop_success(client.state, account.machine_id)
+                _mark_desktop_success(client.state, account.machine_id, ds, control_ok)
                 save_all(store, args.account_id, account, device, client.state)
                 out(True, {
                     "mode": mode,
@@ -1021,7 +1041,7 @@ def cmd_keepalive_tick(args: argparse.Namespace) -> None:
             )
             control_ok = is_ok(resp)
             control_message = response_message(resp) if not control_ok else ""
-            _mark_desktop_success(client.state, account.machine_id)
+            _mark_desktop_success(client.state, account.machine_id, ds, control_ok)
             save_all(store, args.account_id, account, device, client.state)
             out(True, {
                 "mode": mode,
@@ -1063,6 +1083,7 @@ def cmd_keepalive_tick(args: argparse.Namespace) -> None:
             failure_status,
             "desktop session not ready",
             time.time(),
+            args=args,
         )
         if desktop_ok:
             # Extremely defensive: if the holder became live between the two
@@ -1113,6 +1134,7 @@ def cmd_keepalive_tick(args: argparse.Namespace) -> None:
             desktop.get("status") or status,
             _safe_error(exc),
             time.time(),
+            args=args,
         )
         save_all(store, args.account_id, account, device, client.state)
         retry_after = max(1, min(3600, math.ceil(float(client.state.desktop_retry_at or 0.0) - time.time())))
@@ -1181,13 +1203,18 @@ def worker_request(line: str, secrets: str) -> None:
     # Only these fixed operations can use the shared interpreter. Each
     # request reloads its own account, transport and log destination.
     request = json.loads(line)
-    command = {"status": cmd_status, "keepalive-tick": cmd_keepalive_tick,
+    command = {"status": cmd_status, "keepalive-tick": cmd_keepalive_tick, "operate": cmd_operate,
                "recover-login": cmd_recover_login, "update-account": cmd_update_account}[request["command"]]
+    if command is cmd_operate:
+        binding = request.get("settings") or {}
+        if not all(k in binding for k in ("machine_id", "machine_name", "instance_id", "resource_pool_uid")):
+            raise ValueError("missing operation binding")
     response = StringIO()
     with redirect_stdout(response), ExitStack() as cleanup:
         args = argparse.Namespace(
             account_id=request["account_id"], runtime=request["runtime"], secrets=secrets,
             log_dir=request.get("log_dir"), timeout=25, settings=request.get("settings"),
+            operate=request.get("operate") or "",
             cleanup=cleanup, password=request.pop("password", "") if command is cmd_recover_login else "",
         )
         command(args)

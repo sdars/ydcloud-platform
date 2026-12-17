@@ -134,18 +134,29 @@ def _power_flags(rows):
             for key in ("resourceStatus", "resourceStatusCn", "machineStatus") if str(m[key]).strip()}
 
 
+def power_response_ok(response: Any) -> bool:
+    """A success envelope cannot override an explicit negative resource result."""
+    if not is_ok(response) or auth_denied(response):
+        return False
+    for envelope in (response, response_body(response)):
+        if envelope is False:
+            return False
+        if not isinstance(envelope, Mapping):
+            continue
+        if str(envelope.get("success", "")).strip().lower() in {"false", "0"}:
+            return False
+        if str(envelope.get("state", "")).strip().lower() in {"error", "exception", "failed", "false"}:
+            return False
+    return True
+
+
 def confirmed_off(response: Any, account: AccountConfig) -> bool:
     """Display hints may be permissive. Power changes require explicit, consistent evidence."""
-    if not account.machine_id or account.resource_pool_uid or not is_ok(response) or auth_denied(response):
+    if not account.machine_id or account.resource_pool_uid or not power_response_ok(response):
         return False
-    body = response_body(response)
-    for envelope in (response, body):
-        if isinstance(envelope, Mapping) and (envelope.get("success") is False or
-                str(envelope.get("state", "")).lower() in {"error", "exception", "failed", "false"}):
-            return False
     rows = [m for m in extract_machine_candidates(response, explicit_power=True)
             if str(m["machineId"]) == str(account.machine_id)]
-    if len(rows) != 1:
+    if len(rows) != 1 or rows[0]["resourcePoolUid"]:
         return False
     if account.instance_id and str(rows[0]["instanceId"]) != str(account.instance_id):
         return False

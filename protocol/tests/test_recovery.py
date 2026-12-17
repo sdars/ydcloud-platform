@@ -167,6 +167,30 @@ class RecoveryClassificationTests(unittest.TestCase):
         new = SessionState.from_json({"access_token": "t", "desktop_fail_streak": 2, "future": 1})
         self.assertEqual(new.desktop_fail_streak, 2)
 
+    def test_failed_main_link_does_not_start_a_hold_thread_or_report_holding(self) -> None:
+        for info, hint in [({}, "未收到"), ({"main_rx_len": 1}, "不完整"),
+                           ({"main_parsed": {"error_code": 7}}, "拒绝"),
+                           ({"main_tunnel_error": "private"}, "出错")]:
+            session = DesktopSession(ag_ip="127.0.0.1", proxy_mode=True, connected=True, tls_app_rx=2384)
+            with patch.object(threading, "Thread") as thread:
+                self.assertFalse(session._start_hold_if_ready(info))
+                thread.assert_not_called()
+            self.assertEqual(session.auth_stage, "main_link_failed")
+            self.assertIn(hint, session.last_error)
+            self.assertNotIn("private", session.last_error)
+            self.assertEqual(session.status()["session_uptime_sec"], 0)
+
+    def test_closed_session_retains_final_uptime_and_stops_counting(self) -> None:
+        session = DesktopSession(ag_ip="127.0.0.1", proxy_mode=True, connected=True, main_linked=True,
+                                 main_init_seen=True, ticket_ok=True)
+        with patch.object(threading, "Thread") as thread, patch.object(time, "time", return_value=1000):
+            self.assertTrue(session._start_hold_if_ready({}))
+            thread.return_value.start.assert_called_once()
+        with patch.object(time, "time", return_value=4600):
+            session._mark_close("closed")
+        self.assertFalse(session.status()["connected"])
+        self.assertEqual(session.status()["session_uptime_sec"], 3600)
+
     def test_desktop_session_exposes_upstream_failure(self) -> None:
         session = DesktopSession(ag_ip="127.0.0.1")
         session.step2_code = 200

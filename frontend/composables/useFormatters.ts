@@ -271,6 +271,7 @@ export function useFormatters() {
 
   function desktopStage(status?: ProtocolDesktopStatus | null): string {
     if (!status) return '尚未建立运行数据'
+    if (status.auth_stage === 'main_link_failed') return '桌面主通道未建立'
     if (status.connected === false) return '桌面会话已断开'
     if (status.connected && (status.auth_complete || status.main_linked)) return '桌面会话在线'
     if (status.agent_logon_state === 1) return '桌面代理已登录'

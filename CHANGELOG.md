@@ -1,5 +1,11 @@
 # Changelog
 
+## v1.0.8 — 2026-12-17
+
+- Reject stale console confirmations and newly pooled targets. Use the current database binding for device operations via the same worker; clear stale pool and instance data on selection.
+- Respect negative resource acknowledgements and require a fully initialized desktop with a successful status report before allowing a future automatic boot.
+- Schedule only the later of the existing teardown and failure deadlines. Do not create a hold thread on failed negotiation. Preserve final uptime and distinguish main-channel failures from power loss.
+
 ## v1.0.7 — 2026-12-17
 
 - Add per-desktop, opt-in power-on for enabled accounts in both keepalive modes. An authenticated, unambiguous off state is required; transport loss never triggers a restart.

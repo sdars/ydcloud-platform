@@ -176,7 +176,9 @@ def main() -> int:
                     "updated_at": time.time(),
                 },
             )
+            started = time.monotonic()
             result = sess.connect(timeout=connect_timeout)
+            elapsed_ms = int(1000 * (time.monotonic() - started))
             tls_seen = bool(tls_seen or result.get("tls") or sess.tls_server_hello_seen)
             write_status(
                 status_path,
@@ -187,18 +189,15 @@ def main() -> int:
                     "account_id": args.account_id,
                     "reconnects": reconnects,
                     "fail_streak": fail_streak,
+                    "connect_ms": elapsed_ms,
+                    # Only booleans and lengths, never handshake payloads.
                     "result": {
                         k: result.get(k)
                         for k in (
                             "ok",
-                            "message",
                             "step1_reply_len",
-                            "step2_reply",
                             "step2_reply_len",
                             "tls",
-                            "tls_error",
-                            "ice_error",
-                            "spice_link",
                         )
                     },
                     "status": sess.status(),
@@ -217,6 +216,7 @@ def main() -> int:
                     "reconnects": reconnects,
                     "fail_streak": fail_streak,
                     "message": str((result or {}).get("message") or "desktop connect failed"),
+                    "connect_ms": elapsed_ms,
                     "status": failure_status,
                     "updated_at": time.time(),
                 }

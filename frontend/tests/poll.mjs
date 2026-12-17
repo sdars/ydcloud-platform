@@ -13,6 +13,7 @@ assert.equal(fmt.accountOnline({ status: 'online', enabled: false }), false)
 assert.equal(fmt.accountOnline({ status: 'online', enabled: true }), true)
 assert.equal(fmt.accountOnline({ status: 'ok', enabled: true }), false)
 assert.equal(fmt.desktopStage({ connected: false, auth_complete: true, main_linked: true }), '桌面会话已断开')
+assert.equal(fmt.desktopStage({ connected: true, auth_stage: 'main_link_failed', tls: true }), '桌面主通道未建立')
 
 for (const status of ['auth_required', 'need_trust', 'need_sms', 'login_failed', 'trusted_no_token']) {
   assert.equal(fmt.loginPaused(status), true)

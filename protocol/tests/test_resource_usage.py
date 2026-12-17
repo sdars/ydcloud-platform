@@ -78,6 +78,35 @@ class WorkerTests(unittest.TestCase):
                 self.run_request("keepalive-tick", settings=settings)
             self.assertEqual(close.call_count, 2)
 
+    def test_manual_operation_uses_the_latest_binding_not_a_stale_pool(self):
+        self.account.machine_id = "previous"
+        self.account.instance_id = "old-instance"
+        self.account.resource_pool_uid = "old-pool"
+        self.store.save_account(self.account)
+        self.store.save_state("sample", SessionState(access_token="sample"))
+        settings = {"machine_id": "chosen", "instance_id": "new", "machine_name": "desktop",
+                    "resource_pool_uid": None, "mode": "periodic", "interval_seconds": 30}
+        with patch("requests.Session.close", autospec=True) as close, patch.object(
+            CemHttpTransport, "post", return_value=Mock(response={"code": 200})
+        ) as post:
+            with self.assertRaisesRegex(ValueError, "missing operation binding"):
+                self.run_request("operate", operate="available")
+            self.assertFalse(self.run_request("operate", operate="available", settings={**settings, "machine_id": None})["ok"])
+            self.assertTrue(self.run_request("operate", operate="available", settings=settings)["ok"])
+            post.assert_called_once()
+            payload = post.call_args.args[1]
+            self.assertEqual(payload["machineId"], "chosen")
+            self.assertNotIn("resourcePoolUid", payload)
+            self.assertEqual(close.call_count, 2)
+            self.assertEqual(self.store.load_state("sample").power_target, "chosen")
+
+        args = bridge.argparse.Namespace(runtime=self.runtime, account_id="sample", machine_id="new",
+                                         machine_name="", instance_id="", resource_pool_uid="")
+        with redirect_stdout(io.StringIO()):
+            bridge.cmd_select_machine(args)
+        cfg = self.store.load_account("sample")
+        self.assertEqual((cfg.machine_id, cfg.instance_id, cfg.resource_pool_uid), ("new", None, None))
+
     def test_worker_recovery_reloads_state_never_retries_sms_or_retains_user_input(self):
         self.store.save_state("sample", SessionState(auth_required=True, password_recovery_allowed=True))
         with patch("requests.Session.close", autospec=True) as close, patch.object(

@@ -1185,6 +1185,8 @@ class DesktopSession:
         self.profile = resolve_profile(self.profile_name)
 
     def status(self) -> dict[str, Any]:
+        end_at = time.time() if self.connected else self.close_at
+        uptime = max(0, int(end_at - self.session_connected_at)) if self.session_connected_at else 0
         tls_telemetry: dict[str, Any] = {}
         if isinstance(self._tls_telemetry, dict):
             tls_telemetry.update(self._tls_telemetry)
@@ -1234,7 +1236,7 @@ class DesktopSession:
             "hold_ticks": self.hold_ticks,
             "hold_heartbeats": self.hold_heartbeats,
             "hold_last_tx_age_sec": int(max(0.0, time.time() - self.hold_last_tx_at)) if self.hold_last_tx_at else 0,
-            "session_uptime_sec": int(max(0.0, time.time() - self.session_connected_at)) if (self.connected and self.session_connected_at) else 0,
+            "session_uptime_sec": uptime,
             "close_reason": str(self.close_reason or ""),
             "close_at": float(self.close_at or 0.0),
             "server_disconnect_sent": bool(getattr(self, "server_disconnect_sent", False)),
@@ -3316,7 +3318,7 @@ class DesktopSession:
                 self.last_error = "" if self.tls_app_rx > 0 else (aux_err or spice_err or "")
             elif self.connected:
                 self.auth_stage = "holding_no_app"
-                self.last_error = spice_err or ice_err or aux_err or f"tls up but no server app data yet; spice={spice_link_info}"
+                self.last_error = spice_err or ice_err or aux_err or "tls up but no server app data yet"
             else:
                 self.auth_stage = "step2_failed"
                 self.last_error = tls_err or ice_err or spice_err or self.last_error
@@ -3334,22 +3336,7 @@ class DesktopSession:
                 except Exception as exc:
                     spice_link_info["initial_rx_observe_error"] = str(exc)
 
-            self._thread = threading.Thread(
-                target=self._hold_loop, name=f"desktop-session-{self.vmid[:8] or 'na'}", daemon=True
-            )
-            self._thread.start()
-            auth_ok = bool(
-                self.connected
-                and (
-                    not self.proxy_mode
-                    or self.main_linked
-                    or self.ticket_ok
-                    or self.main_init_seen
-                )
-            )
-            if auth_ok:
-                self.session_connected_at = time.time()
-                self.hold_last_tx_at = self.session_connected_at
+            auth_ok = self._start_hold_if_ready(spice_link_info)
             return {
                 "ok": auth_ok,
                 "step1_reply_len": len(reply),
@@ -3367,6 +3354,32 @@ class DesktopSession:
                 "status": self.status(),
                 "message": "" if auth_ok else (self.last_error or "desktop auth not established"),
             }
+
+    def _start_hold_if_ready(self, link: dict[str, Any]) -> bool:
+        # Use the existing connect result as the thread gate. A socket with
+        # application data alone is not evidence of a usable proxy desktop.
+        if not self.connected:
+            return False
+        if self.proxy_mode and not (self.main_linked or self.ticket_ok or self.main_init_seen):
+            self.auth_stage = "main_link_failed"
+            # Do not persist exception text or raw negotiation frames.
+            parsed = link.get("main_parsed") or {}
+            if "main_tunnel_error" in link:
+                self.last_error = "桌面主通道建立出错"
+            elif parsed.get("error_code"):
+                self.last_error = "云端拒绝建立桌面主通道"
+            elif not link.get("main_rx_len"):
+                self.last_error = "未收到桌面主通道应答"
+            else:
+                self.last_error = "桌面主通道应答不完整或无法识别"
+            return False
+        self.session_connected_at = time.time()
+        self.hold_last_tx_at = self.session_connected_at
+        self._thread = threading.Thread(
+            target=self._hold_loop, name=f"desktop-session-{self.vmid[:8] or 'na'}", daemon=True
+        )
+        self._thread.start()
+        return True
 
     def connect_with_retry(self, attempts: int = 3, timeout: float = 20.0, delay: float = 3.0) -> dict[str, Any]:
         """Retry when CAG drops the main REDQ reply during tunnel setup."""

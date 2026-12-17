@@ -341,18 +341,61 @@ async fn manual_shutdown_disarms_boot_before_a_lost_reply() {
     let session = s.db.create_session(&a.tenant_id, 1).unwrap();
     headers.insert("x-session-token", session.parse().unwrap());
     for (machine, status) in [("old", StatusCode::CONFLICT), ("machine", StatusCode::OK)] {
-        let req = AutoPowerReq { machine_id: machine.into(), enabled: true };
+        let req = serde_json::from_value(json!({"machine_id":machine,"enabled":true})).unwrap();
         let r = api_auto_power_on(State(s.clone()), headers.clone(), Path(a.id.clone()), Json(req)).await;
         assert_eq!(r.status(), status);
     }
     assert!(s.db.get_cloud_account(&a.id).unwrap().unwrap().auto_power_on);
     for op in ["shutdown", "powerOff", "power-off", "power_off", "关机"] { assert!(manual_shutdown(op)); }
     for op in ["available", "restart", "reload", "checkDetail"] { assert!(!manual_shutdown(op)); }
-    let req = OperateReq { operate: "shutdown".into() };
-    // The fixture rejects non-worker calls, simulating a lost power response.
+    let req = OperateReq { operate: "shutdown".into(), target: None };
+    // The worker consumed the command but its reply was lost. Do not replay it.
+    fs::write(f.root.join("reply"), "invalid\n").unwrap();
     let r = api_operate(State(s.clone()), headers, Path(a.id.clone()), Json(req)).await;
     assert_eq!(r.status(), StatusCode::BAD_GATEWAY);
     assert!(!s.db.get_cloud_account(&a.id).unwrap().unwrap().auto_power_on);
+    assert_eq!(f.lines("requests").len(), 1);
+    s.bridge.shutdown().await;
+}
+
+#[tokio::test]
+async fn stale_power_confirmation_cannot_authorize_or_operate_a_new_target() {
+    let f = Fixture::new();
+    let a = f.account();
+    let s = &f.state;
+    let mut headers = HeaderMap::new();
+    let session = s.db.create_session(&a.tenant_id, 1).unwrap();
+    headers.insert("x-session-token", session.parse().unwrap());
+    let mut snapshot = json!({"machine_id":"machine","instance_id":"","resource_pool_uid":""});
+    let updated = s.db.update_cloud_account(&a.id, None, None, None, None, None,
+        None, None, Some("new"), None, None, None, None, None, None).unwrap();
+    let mut stale = snapshot.clone();
+    stale["enabled"] = json!(true);
+    let req = serde_json::from_value(stale).unwrap();
+    let response = api_auto_power_on(State(s.clone()), headers.clone(), Path(a.id.clone()), Json(req)).await;
+    assert_eq!(response.status(), StatusCode::CONFLICT);
+    assert!(!s.db.get_cloud_account(&a.id).unwrap().unwrap().auto_power_on);
+    s.db.set_auto_power_on(&a.id, "machine", true).unwrap();
+    for op in ["available", "shutdown", "restart", "reload"] {
+        let req = serde_json::from_value(json!({"operate":op,"target":snapshot})).unwrap();
+        let response = api_operate(State(s.clone()), headers.clone(), Path(a.id.clone()), Json(req)).await;
+        assert_eq!(response.status(), StatusCode::CONFLICT);
+    }
+    assert!(s.db.get_cloud_account(&a.id).unwrap().unwrap().auto_power_on);
+    assert!(f.lines("requests").is_empty());
+    snapshot["instance_id"] = json!("new");
+    let req = serde_json::from_value(json!({"operate":"available","target":snapshot})).unwrap();
+    let response = api_operate(State(s.clone()), headers, Path(a.id.clone()), Json(req)).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    s.bridge.keepalive_tick(&s.db.account_runtime_dir(&a.id), &updated).await.unwrap();
+    assert_eq!(f.lines("starts").len(), 1);
+    let requests = f.lines("requests");
+    assert_eq!(requests.len(), 2);
+    let request: Value = serde_json::from_str(&requests[0]).unwrap();
+    assert_eq!(request["command"], "operate");
+    assert_eq!(request["operate"], "available");
+    assert_eq!(request["settings"]["instance_id"], "new");
+    assert_eq!(request["settings"]["auto_power_on"], false);
     s.bridge.shutdown().await;
 }
 
