@@ -379,6 +379,79 @@ fn a_new_verification_cannot_succeed_from_an_old_token_or_an_empty_success() {
 }
 
 #[tokio::test]
+async fn stale_challenges_cannot_send_or_submit_after_a_successful_login() {
+    let f = Fixture::new();
+    let a = f.account();
+    let s = &f.state;
+    let mut headers = HeaderMap::new();
+    let session = s.db.create_session(&a.tenant_id, 1, false).unwrap();
+    headers.insert("x-session-token", session.parse().unwrap());
+    let step = finish_login(s, &a, "password_login", bridge_result(false, json!({"need_trust":true})))
+        .await.unwrap().account;
+    assert!(check_challenge(&step, "trust", Some(&step.updated_at)).is_ok());
+    assert!(check_challenge(&step, "twoFactorAuth", None).is_err());
+    let stale = api_trust_device(State(s.clone()), headers.clone(), Path(a.id.clone()),
+        Json(TrustReq { code:"sample".into(), mobile:None, challenge_at:Some("previous".into()) })).await;
+    assert_eq!(stale.status(), StatusCode::CONFLICT);
+    let signed_in = finish_login(s, &step, "trust_device", bridge_result(true, json!({"has_token":true})))
+        .await.unwrap().account;
+    let before = s.db.list_job_logs(None, Some(&a.id), 10).unwrap().len();
+    for kind in ["trust", "Trust_Device", "two-factor", "twoFactorAuth", "twoFactorsAuthentication"] {
+        let sent = api_send_sms(State(s.clone()), headers.clone(), Path(a.id.clone()),
+            Json(SmsReq { code_type:Some(kind.into()), mobile:None, challenge_at:None })).await;
+        assert_eq!(sent.status(), StatusCode::CONFLICT);
+    }
+    let duplicate = api_trust_device(State(s.clone()), headers.clone(), Path(a.id.clone()),
+        Json(TrustReq { code:"sample".into(), mobile:None, challenge_at:Some(step.updated_at) })).await;
+    assert_eq!(duplicate.status(), StatusCode::CONFLICT);
+    let other = api_two_factor(State(s.clone()), headers, Path(a.id.clone()),
+        Json(TwoFactorReq { code:"sample".into(), mobile:None, password:None, challenge_at:None })).await;
+    assert_eq!(other.status(), StatusCode::CONFLICT);
+    assert!(check_challenge(&signed_in, "login", None).is_ok());
+    assert!(check_challenge(&CloudAccount {status: "need_sms".into(), ..a.clone()}, "twoFactorAuth", None).is_ok());
+    assert_eq!(s.db.get_cloud_account(&a.id).unwrap().unwrap().status, "logged_in");
+    assert_eq!(s.db.list_job_logs(None, Some(&a.id), 10).unwrap().len(), before);
+    assert!(f.lines("starts").is_empty());
+}
+
+#[test]
+fn trust_history_never_confuses_prior_attempts_or_another_account_with_a_login() {
+    let f = Fixture::new();
+    let a = f.account();
+    let db = &f.state.db;
+    let success = json!({"has_token": true});
+    db.add_job_log(&a.tenant_id, &a.id, "trust_device", true, "", json!({"has_token": false})).unwrap();
+    db.add_job_log(&a.tenant_id, &a.id, "trust_device", false, "", success.clone()).unwrap();
+    db.add_job_log(&a.tenant_id, &a.id, "password_login", true, "", success.clone()).unwrap();
+    db.add_job_log(&a.tenant_id, "other", "trust_device", true, "", success.clone()).unwrap();
+    db.add_job_log("other", &a.id, "trust_device", true, "", success.clone()).unwrap();
+    assert_eq!(db.last_trust_login_at(&a).unwrap(), None);
+    db.add_job_log(&a.tenant_id, &a.id, "trust_device", true, "", success).unwrap();
+    let at = db.last_trust_login_at(&a).unwrap().unwrap();
+    db.add_job_log(&a.tenant_id, &a.id, "recover_login", false, "", json!({"need_trust":true})).unwrap();
+    assert_eq!(db.last_trust_login_at(&a).unwrap(), Some(at));
+}
+
+#[tokio::test]
+async fn a_missing_marker_does_not_trigger_first_use_or_automatic_login() {
+    let f = Fixture::new();
+    let a = f.account();
+    let s = &f.state;
+    let file = s.db.account_runtime_dir(&a.id).join("accounts").join(format!("{}.json", a.id));
+    fs::remove_file(&file).unwrap();
+    let reply = json!({"ok":false, "data":{"action":"auth_required", "auth_reason":"runtime_incomplete",
+        "password_recovery":false, "power_state":"unknown"}});
+    fs::write(f.root.join("reply"), format!("{reply}\n")).unwrap();
+    for _ in 0..3 { assert!(run_due_accounts(s).await.unwrap().is_none()); }
+    let requests = f.lines("requests");
+    assert_eq!(requests.len(), 1);
+    assert!(requests[0].contains("keepalive-tick"));
+    assert_eq!(s.db.get_cloud_account(&a.id).unwrap().unwrap().status, "auth_required");
+    assert!(!file.exists());
+    s.bridge.shutdown().await;
+}
+
+#[tokio::test]
 async fn denied_account_sleeps_through_scheduler_wakes_until_login() {
     let f = Fixture::new();
     let a = f.account();

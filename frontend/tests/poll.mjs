@@ -38,6 +38,13 @@ assert.equal(evidence[1].value, fmt.formatDate(1797393869000))
 const auth = fmt.detailRows({ auth_reason: 'token_invalid', ticket_result: 'unauthorized', ticket_age_sec: 98220 })
 assert.deepEqual(auth.map(item => item.value), ['访问凭据失效', '云端拒绝（401，未说明原因）', '27 小时 17 分钟'])
 assert.deepEqual(fmt.detailRows({ auth_reason: 'private', ticket_result: 'private', token_age_sec: 'private', accessToken: 'private' }), [])
+assert.deepEqual(fmt.detailRows({ trust_source: 'code_30002009' }),
+  [{ label: '可信验证依据', value: '云端明确要求验证（30002009）' }])
+assert.deepEqual(fmt.detailRows({ trust_source: 'prior_status' }).map(item => item.value), ['登录前的设备状态'])
+assert.deepEqual(fmt.detailRows({ auth_reason: 'runtime_incomplete' }).map(item => item.value), ['本地账号数据不完整，已停止自动登录'])
+for (const bad of ['private', 'constructor', { message: 'private' }, null]) {
+  assert.deepEqual(fmt.detailRows({ trust_source: bad }), [])
+}
 
 for (const [key, text] of [['rotated', '收到新登录票据'], ['unchanged', '返回原登录票据'], ['not_returned', '仅返回访问凭据']]) {
   assert.equal(fmt.ticketRotationLabel(key), text)

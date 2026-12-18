@@ -57,6 +57,10 @@ class AuthenticationRequired(RuntimeError):
         self.reason = reason
 
 
+def _temporary_code(code: str) -> bool:
+    return code in {"408", "429"} or (len(code) == 3 and code.isdigit() and code.startswith("5"))
+
+
 def auth_reason(response: Any) -> str:
     """Return only a fixed reason code; never copy provider text into diagnostics."""
     if not isinstance(response, Mapping):
@@ -79,6 +83,11 @@ def auth_reason(response: Any) -> str:
         "账号停用", "账号已锁定", "账号已冻结", "账号已停用", "forbidden", "accessdenied",
     )):
         return "blocked"
+    # A historical flag or a challenge-shaped body on a throttled/outage
+    # response cannot establish a new challenge. Explicit denials still win.
+    if (_temporary_code(response_error_code(response)) and "401" not in codes
+            and not any(obj.get("needSms") is True for obj in (response, body))):
+        return ""
     if not issued and body.get("isCurrentDeviceTrustBeforeLogin") is False:
         return "trust"
     if (any(obj.get("needSms") is True for obj in (response, body))
@@ -225,19 +234,18 @@ class CloudPcProtocolClient:
         body = body if isinstance(body, Mapping) else {}
         message = response_message(resp)
         decision = auth_reason(resp)
+        code = response_error_code(resp)
+        # A failed transport or throttled login does not revoke an earlier
+        # session. Do not install anything from the response, reuse the old
+        # token as proof of success, or replay this interactive login.
+        if not decision and _temporary_code(code):
+            return LoginResult(False, self.state, None, message="登录服务暂不可用", temporary=True)
         # Password authentication may still require trust before a ticket can be used.
         trust = decision == "trust" or (
             not decision and not verification and body.get("isCurrentDeviceTrustBeforeLogin") is False
             and not (body.get("accessToken") or body.get("token"))
         )
         sms = decision == "sms"
-        code = response_error_code(resp)
-        # A failed transport or throttled login does not revoke an earlier
-        # session. Do not install anything from the response, reuse the old
-        # token as proof of success, or replay this interactive login.
-        if (not decision and not trust and (code in {"408", "429"} or
-                (len(code) == 3 and code.isdigit() and code.startswith("5")))):
-            return LoginResult(False, self.state, None, message="登录服务暂不可用", temporary=True)
         accepted = acknowledged(resp) and not (trust or decision)
         self._reset_ticket_retry()
         if accepted:

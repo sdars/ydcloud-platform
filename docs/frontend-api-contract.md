@@ -89,7 +89,7 @@ admin username cannot be registered.
 |---|---|---|---|
 | GET | `/api/accounts` | auth | `CloudAccount[]` |
 | POST | `/api/accounts` | see below | `CloudAccount` |
-| GET | `/api/accounts/:id` | auth | `{account,protocol}` |
+| GET | `/api/accounts/:id` | auth | `{account,protocol,last_trust_login_at}` |
 | PUT | `/api/accounts/:id` | partial update | `CloudAccount` |
 | DELETE | `/api/accounts/:id` | auth | `{deleted:true}` |
 
@@ -131,10 +131,10 @@ the account runtime directory. The UI must require explicit confirmation.
 | Method | Path | Request | Data |
 |---|---|---|---|
 | POST | `/api/accounts/:id/password-login` | `{password?}` | `CloudAccount` |
-| POST | `/api/accounts/:id/send-sms` | `{code_type?,mobile?}` | protocol response data |
+| POST | `/api/accounts/:id/send-sms` | `{code_type?,mobile?,challenge_at?}` | protocol response data |
 | POST | `/api/accounts/:id/sms-login` | `{code,mobile?}` | `CloudAccount` |
-| POST | `/api/accounts/:id/trust-device` | `{code,mobile?}` | `CloudAccount` |
-| POST | `/api/accounts/:id/two-factor` | `{code,password?,mobile?}` | `CloudAccount` |
+| POST | `/api/accounts/:id/trust-device` | `{code,mobile?,challenge_at?}` | `CloudAccount` |
+| POST | `/api/accounts/:id/two-factor` | `{code,password?,mobile?,challenge_at?}` | `CloudAccount` |
 | POST | `/api/accounts/:id/discover` | none | `{machines,selected}` |
 | POST | `/api/accounts/:id/select-machine` | `{machine_id,machine_name?,instance_id?,resource_pool_uid?}` | selected machine object |
 | POST | `/api/accounts/:id/auto-power-on` | `{machine_id,instance_id?,resource_pool_uid?,enabled:boolean}` | updated `CloudAccount`, HTTP 409 on stale binding or unsupported target |
@@ -146,6 +146,19 @@ Supported SMS `code_type` values come from the protocol layer and include
 `login`, `trust`, `twoFactorAuth`, `reload`, `transfer`, `active`, `forget`,
 `changeCheck`, `change` and `unbind`. The normal operator flows expose only the
 relevant types for the current authentication stage.
+
+`trust` and `twoFactorAuth` sends and submissions require `need_trust` and
+`need_sms`, respectively. Send the displayed account's `updated_at` unchanged
+as `challenge_at` for both calls. A different step or a stale timestamp returns
+HTTP 409 without contacting the provider. Refresh the detail; never replay input.
+Normal SMS sign-in does not require an existing challenge.
+
+`last_trust_login_at` is the latest recorded successful trust login with an
+access credential for this account and tenant, or null if unavailable or not
+in `need_trust`. It is not proof of ongoing trust. Login job details may contain
+`trust_source` (`code_30002009`, `provider_flag`, `prior_status`, `message`).
+`protocol.data.auth_reason=runtime_incomplete` indicates a local data problem,
+not a cloud login denial. Do not prompt for an OTP until the files are checked.
 
 Supported machine operations are `available`, `shutdown`, `restart`, `reload`,
 `connect`, `checkDetail` and `practicalFunction`. Destructive actions require a

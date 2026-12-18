@@ -70,6 +70,7 @@ const operations: Array<{ key: OperationKey; label: string; description: string;
 const account = computed(() => detail.value?.account || null)
 const protocol = computed(() => detail.value?.protocol || null)
 const protocolData = computed(() => protocol.value?.data || null)
+const runtimeIncomplete = computed(() => protocolData.value?.auth_reason === 'runtime_incomplete')
 const desktop = computed<ProtocolDesktopStatus | null>(() => protocolData.value?.desktop || null)
 const protocolState = computed(() => protocolData.value?.state || null)
 const rotationLabel = computed(() => ticketRotationLabel(protocolState.value?.ticket_rotation))
@@ -396,8 +397,7 @@ async function checkVerificationResult() {
   // never resend input or report success based on an older login.
   const before = account.value?.status
   await load(false)
-  if (account.value && account.value.status !== before &&
-      ['ticket_pending', 'auth_required', 'logged_in', 'ready'].includes(account.value.status)) {
+  if (runtimeIncomplete.value || (account.value && account.value.status !== before)) {
     verificationOpen.value = false
   }
 }
@@ -463,7 +463,8 @@ usePoll(() => {
           </div>
         </div>
         <div class="detail-hero__actions">
-          <button v-if="loginPaused(account.status)" class="btn btn--accent" type="button" :disabled="Boolean(actionBusy) || refreshing" @click="resumeLogin">
+          <button v-if="runtimeIncomplete" class="btn btn--secondary" type="button" :disabled="refreshing" @click="load(false)">重新读取状态</button>
+          <button v-else-if="loginPaused(account.status)" class="btn btn--accent" type="button" :disabled="Boolean(actionBusy) || refreshing" @click="resumeLogin">
             <AppIcon name="shield" :size="15" />{{ recommendedVerify === 'password' ? '重新登录' : '完成验证' }}
           </button>
           <button v-else class="btn btn--secondary" type="button" :disabled="Boolean(actionBusy) || refreshing" @click="connectNow">
@@ -484,7 +485,11 @@ usePoll(() => {
       </section>
 
       <div v-if="errorMessage" class="inline-error" role="status"><AppIcon name="alert" :size="16" /><span>{{ errorMessage }}</span><button type="button" @click="refreshAll(false)">重试</button></div>
-      <div v-if="account.status === 'ticket_pending'" class="account-error-note" role="status">
+      <div v-if="runtimeIncomplete" class="account-error-note" role="status">
+        <AppIcon name="alert" :size="16" />
+        <div><strong>本地账号数据不完整</strong><p>请先检查运行目录、数据挂载和文件完整性。系统不会据此重建设备或发起登录。</p></div>
+      </div>
+      <div v-else-if="account.status === 'ticket_pending'" class="account-error-note" role="status">
         <AppIcon name="clock" :size="16" />
         <div>
           <strong>待换取访问凭据</strong>
@@ -497,6 +502,10 @@ usePoll(() => {
         <div>
           <strong>{{ loginPaused(account.status) ? '登录待确认，暂时无法查询电源状态' : account.status.startsWith('power') ? statusMeta(account.status).label : '最近一次运行未完成' }}</strong>
           <p v-if="account.last_error">{{ safeText(account.last_error) }}</p>
+          <p v-if="account.status === 'need_trust'">
+            <template v-if="detail?.last_trust_login_at">上次完成可信验证并取得登录凭据：{{ formatDate(detail.last_trust_login_at) }}。</template>
+            之前通过验证不代表永久免验，再次验证也不一定是更换了设备。
+          </p>
           <p v-if="loginPaused(account.status) && account.enabled">登录中断不代表已关机。完成登录验证后，守护会自动继续。</p>
           <p v-if="desktop?.last_close_at">最近一次断开：{{ formatDate(desktop.last_close_at * 1000) }} · {{ closeKind(desktop.last_close_kind) }} · 此前心跳 {{ desktop.last_close_heartbeats }} 次</p>
         </div>
@@ -513,7 +522,8 @@ usePoll(() => {
           <section class="surface section-card auth-section">
             <header class="section-card__head"><div><p class="eyebrow">AUTHENTICATION</p><h2>登录与验证</h2></div><span class="section-meta">凭据保存：{{ account.has_password ? '已保存' : '未保存' }}</span></header>
             <p class="section-intro">云账号：{{ cloudLoginState(account.status, protocolState) }}。桌面断开不代表登录失效。</p>
-            <p v-if="account.status === 'ticket_pending'">请等待换票结果，不需要再次验证。</p>
+            <p v-if="runtimeIncomplete">请先修复本地数据，再确认账号状态。</p>
+            <p v-else-if="account.status === 'ticket_pending'">请等待换票结果，不需要再次验证。</p>
             <div v-else class="auth-action-grid">
               <button class="auth-action" :class="{ 'auth-action--recommended': recommendedVerify === 'password' }" type="button" @click="openPasswordLogin">
                 <span class="auth-action__icon"><AppIcon name="key" :size="18" /></span>
@@ -525,12 +535,12 @@ usePoll(() => {
                 <span class="auth-action__copy"><strong>短信登录</strong><small>发送登录验证码并建立会话</small></span>
                 <AppIcon name="chevron-right" :size="14" />
               </button>
-              <button class="auth-action" :class="{ 'auth-action--recommended': recommendedVerify === 'trust' }" type="button" @click="openVerification('trust')">
+              <button v-if="account.status === 'need_trust'" class="auth-action auth-action--recommended" type="button" @click="openVerification('trust')">
                 <span class="auth-action__icon"><AppIcon name="shield" :size="18" /></span>
-                <span class="auth-action__copy"><strong>可信设备<span v-if="recommendedVerify === 'trust'" class="recommend-badge">建议</span></strong><small>完成新设备可信认证并换取凭据</small></span>
+                <span class="auth-action__copy"><strong>可信设备<span class="recommend-badge">建议</span></strong><small>完成本次登录的可信设备验证</small></span>
                 <AppIcon name="chevron-right" :size="14" />
               </button>
-              <button class="auth-action" :class="{ 'auth-action--recommended': recommendedVerify === 'two-factor' }" type="button" @click="openVerification('two-factor')">
+              <button v-if="account.status === 'need_sms'" class="auth-action auth-action--recommended" type="button" @click="openVerification('two-factor')">
                 <span class="auth-action__icon"><AppIcon name="lock" :size="18" /></span>
                 <span class="auth-action__copy"><strong>双因子验证<span v-if="recommendedVerify === 'two-factor'" class="recommend-badge">建议</span></strong><small>验证双因子短信并完成登录</small></span>
                 <AppIcon name="chevron-right" :size="14" />

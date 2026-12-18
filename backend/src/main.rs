@@ -206,6 +206,7 @@ struct PasswordLoginReq {
 struct SmsReq {
     code_type: Option<String>,
     mobile: Option<String>,
+    challenge_at: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -218,6 +219,7 @@ struct SmsLoginReq {
 struct TrustReq {
     code: String,
     mobile: Option<String>,
+    challenge_at: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -225,6 +227,7 @@ struct TwoFactorReq {
     code: String,
     password: Option<String>,
     mobile: Option<String>,
+    challenge_at: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -408,12 +411,10 @@ async fn api_list_accounts(State(state): State<AppState>, headers: HeaderMap) ->
     }
 }
 
-async fn ensure_runtime_initialized(state: &AppState, account: &CloudAccount) -> Result<(), String> {
+// Only an explicit account creation may initialize a new runtime. A missing
+// file on an existing account can mean that the data mount is incomplete.
+async fn initialize_new_runtime(state: &AppState, account: &CloudAccount) -> Result<(), String> {
     let runtime = state.db.account_runtime_dir(&account.id);
-    let marker = runtime.join("accounts").join(format!("{}.json", account.id));
-    if marker.exists() {
-        return Ok(());
-    }
     let res = state
         .bridge
         .init_account(
@@ -464,7 +465,7 @@ async fn api_create_account(
         Err(e) => return err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
     };
 
-    if let Err(e) = ensure_runtime_initialized(&state, &account).await {
+    if let Err(e) = initialize_new_runtime(&state, &account).await {
         let _ = state.db.add_job_log(&user.id, &account.id, "init", false, &e, json!({}));
         return err(StatusCode::BAD_GATEWAY, format!("初始化协议运行时失败: {}", e));
     }
@@ -600,7 +601,6 @@ async fn finish_login(
 }
 
 async fn login_password_flow(state: &AppState, account: &CloudAccount, password: &str) -> Result<LoginOutcome, String> {
-    ensure_runtime_initialized(state, account).await?;
     let runtime = state.db.account_runtime_dir(&account.id);
     let res = state.bridge.password_login_direct(&runtime, &account.id, password).await
         .map_err(|e| e.to_string())?;
@@ -651,8 +651,12 @@ async fn api_get_account(State(state): State<AppState>, headers: HeaderMap, Path
     }
     let runtime = state.db.account_runtime_dir(&id);
     let proto = state.bridge.status(&runtime, &id).await.ok();
+    let last_trust_login_at = if account.status == "need_trust" {
+        state.db.last_trust_login_at(&account).unwrap_or_default()
+    } else { None };
     ok(json!({
         "account": account,
+        "last_trust_login_at": last_trust_login_at,
         "protocol": proto.map(|p| json!({"ok": p.ok, "data": p.data, "message": p.message})),
     }))
     .into_response()
@@ -720,9 +724,6 @@ async fn api_update_account(
             return err(StatusCode::BAD_GATEWAY, e);
         }
     }
-    if let Err(e) = ensure_runtime_initialized(&state, &updated).await {
-        return err(StatusCode::BAD_GATEWAY, e);
-    }
     let runtime = state.db.account_runtime_dir(&id);
     if updated.mode != account.mode || updated.interval_seconds != account.interval_seconds ||
         updated.machine_id != account.machine_id || updated.machine_name != account.machine_name ||
@@ -789,6 +790,21 @@ async fn api_password_login(
     login_reply(&state, &mut schedule, result, true)
 }
 
+// Called under the schedule lock after re-reading the account. A delayed
+// form must not replace a successful login or a newer verification prompt.
+fn check_challenge(account: &CloudAccount, kind: &str, observed: Option<&str>) -> Result<(), Response> {
+    let normalized = kind.trim().replace(['-', '_'], "").to_ascii_lowercase();
+    let required = match normalized.as_str() {
+        "trust" | "trustdevice" => "need_trust",
+        "twofactor" | "twofactorauth" | "twofactorsauthentication" => "need_sms",
+        _ => return Ok(()),
+    };
+    if account.status != required || observed.is_some_and(|at| at != account.updated_at) {
+        return Err(err(StatusCode::CONFLICT, "验证步骤已变更或已完成，请刷新账号状态，不要重复提交"));
+    }
+    Ok(())
+}
+
 async fn api_send_sms(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -808,11 +824,11 @@ async fn api_send_sms(
     if let Err(e) = ensure_account_access(&user, &account) {
         return e;
     }
-    if let Err(e) = ensure_runtime_initialized(&state, &account).await {
-        return err(StatusCode::BAD_GATEWAY, e);
+    let code_type = req.code_type.unwrap_or_else(|| "login".into());
+    if let Err(e) = check_challenge(&account, &code_type, req.challenge_at.as_deref()) {
+        return e;
     }
     let runtime = state.db.account_runtime_dir(&id);
-    let code_type = req.code_type.unwrap_or_else(|| "login".into());
     match state
         .bridge
         .send_sms(&runtime, &id, &code_type, req.mobile.as_deref())
@@ -856,9 +872,6 @@ async fn api_sms_login(
     if let Err(e) = ensure_account_access(&user, &account) {
         return e;
     }
-    if let Err(e) = ensure_runtime_initialized(&state, &account).await {
-        return err(StatusCode::BAD_GATEWAY, e);
-    }
     let runtime = state.db.account_runtime_dir(&id);
     match state
         .bridge
@@ -892,8 +905,8 @@ async fn api_trust_device(
     if let Err(e) = ensure_account_access(&user, &account) {
         return e;
     }
-    if let Err(e) = ensure_runtime_initialized(&state, &account).await {
-        return err(StatusCode::BAD_GATEWAY, e);
+    if let Err(e) = check_challenge(&account, "trust", req.challenge_at.as_deref()) {
+        return e;
     }
     let runtime = state.db.account_runtime_dir(&id);
     match state
@@ -928,13 +941,13 @@ async fn api_two_factor(
     if let Err(e) = ensure_account_access(&user, &account) {
         return e;
     }
+    if let Err(e) = check_challenge(&account, "twoFactorAuth", req.challenge_at.as_deref()) {
+        return e;
+    }
     let password = match req.password.or_else(|| state.db.get_account_password(&id).ok().flatten()) {
         Some(p) if !p.is_empty() => p,
         _ => return err(StatusCode::BAD_REQUEST, "缺少密码"),
     };
-    if let Err(e) = ensure_runtime_initialized(&state, &account).await {
-        return err(StatusCode::BAD_GATEWAY, e);
-    }
     let runtime = state.db.account_runtime_dir(&id);
     match state
         .bridge
@@ -1323,7 +1336,6 @@ async fn run_keepalive_once(
     state: &AppState,
     account: &CloudAccount,
 ) -> Result<CloudAccount, KeepaliveFailure> {
-    ensure_runtime_initialized(state, account).await?;
     let runtime = state.db.account_runtime_dir(&account.id);
     let res = state.bridge.keepalive_tick(&runtime, account).await.map_err(|e| e.to_string())?;
     // Recovery is a separate operation, never a replay of the interrupted tick.

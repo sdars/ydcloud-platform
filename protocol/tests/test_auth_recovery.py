@@ -48,6 +48,7 @@ class AuthBoundaries(unittest.TestCase):
         self.device = DeviceProfile.stable_for_account("fixture")
         self.client = service.CloudPcProtocolClient(self.transport, self.account, self.device, self.state)
         self.store = bridge.ConfigStore(self.root)
+        bridge.save_all(self.store, "fixture", self.account, self.device, self.state)
         self.ctx = (self.store, self.client, self.account, self.device, self.state, self.transport)
 
     def run_cmd(self, command=bridge.cmd_keepalive_tick, *, desktop=None):
@@ -343,6 +344,38 @@ class AuthBoundaries(unittest.TestCase):
                 self.assertEqual(self.state.to_json(), before)
                 self.assertEqual(self.store.load_state("fixture").to_json(), before)
 
+    def test_transient_login_with_historical_trust_fields_is_not_a_new_challenge(self):
+        before = self.state.to_json()
+        for code in (408, 429, 503):
+            self.transport.post.return_value = reply({**OK, "body": {
+                "errorCode": code, "isCurrentDeviceTrustBeforeLogin": False, "accessTicket": "not-issued",
+            }})
+            for cmd in (bridge.cmd_password_login, bridge.cmd_trust_device, bridge.cmd_two_factor):
+                result = self.run_cmd(cmd)
+                self.assertFalse(result["ok"])
+                self.assertEqual(result["data"]["action"], "login_unconfirmed")
+                self.assertEqual(self.state.to_json(), before)
+                self.assertEqual(self.store.load_state("fixture").to_json(), before)
+        self.assertEqual(self.transport.post.call_count, 9)
+
+    def test_trust_prompt_sources_are_distinct_and_never_include_provider_data(self):
+        for prompt, expected in [
+            ({"errorCode": 30002009}, "code_30002009"),
+            ({"errorCode": 503, "body": {"code": "30002009"}}, "code_30002009"),
+            ({"errorCode": 429, "needTrust": True}, "provider_flag"),
+            ({**OK, "body": {"isCurrentDeviceTrustBeforeLogin": False}}, "prior_status"),
+            ({"errorCode": 401, "message": "请做可信设备验证 private"}, "message"),
+        ]:
+            self.transport.post.return_value = reply({**prompt, "extra": "private"})
+            result = self.run_cmd(bridge.cmd_password_login)
+            self.assertFalse(result["ok"])
+            self.assertTrue(result["data"]["need_trust"])
+            self.assertEqual(result["data"]["trust_source"], expected)
+            self.assertNotIn("private", str(result))
+            self.assertTrue(self.state.auth_required)
+            self.assertFalse(self.state.password_recovery_allowed)
+        self.assertEqual(self.paths, [builders.LOGIN_VERIFY_PATH] * 5)
+
     def test_explicit_denial_in_a_transient_envelope_must_still_pause(self):
         self.transport.post.return_value = reply({"errorCode": 503, "body": {"code": 401}})
         result = self.run_cmd(bridge.cmd_password_login)
@@ -410,6 +443,7 @@ class AuthBoundaries(unittest.TestCase):
         result = self.run_cmd(bridge.cmd_recover_login)
         self.assertFalse(result["ok"])
         self.assertTrue(result["data"]["need_trust"])
+        self.assertEqual(result["data"]["trust_source"], "code_30002009")
         self.assertNotIn("temporary", str(result))
         self.assertFalse(self.run_cmd()["data"]["password_recovery"])
         self.assertFalse(self.run_cmd(bridge.cmd_recover_login)["ok"])

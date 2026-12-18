@@ -108,6 +108,7 @@ const CHANNEL_LABELS: Record<number, string> = {
 }
 
 const AUTH_DIAGNOSTICS = new Map<string, string>([
+  ['runtime_incomplete', '本地账号数据不完整，已停止自动登录'],
   ['token_invalid', '访问凭据失效'], ['ticket_invalid', '登录票据失效'], ['login_invalid', '登录状态失效'],
   ['unauthorized', '云端拒绝（401，未说明原因）'], ['blocked', '访问被拒绝，需人工确认'],
   ['trust', '需要可信设备验证'], ['sms', '需要短信验证'], ['login_required', '需要登录'],
@@ -115,6 +116,11 @@ const AUTH_DIAGNOSTICS = new Map<string, string>([
   ['unconfirmed', '请求结果未确认'], ['unconfirmed_rejected', '新凭据未通过首次确认'],
   ['renewed', '已取得访问凭据'], ['rejected', '换票被拒绝'], ['skipped', '未尝试'],
   ['rate_limited', '云端限流'], ['provider_error', '云端暂不可用'], ['backoff', '等待重试时间']
+])
+
+const TRUST_SOURCES = new Map<string, string>([
+  ['code_30002009', '云端明确要求验证（30002009）'], ['provider_flag', '云端要求验证'],
+  ['prior_status', '登录前的设备状态'], ['message', '云端消息提示']
 ])
 
 function ticketRotationLabel(value: unknown): string {
@@ -328,6 +334,11 @@ export function useFormatters() {
       if (rows.length >= 28 || depth > 2 || !value || typeof value !== 'object') return
       for (const [key, item] of Object.entries(value as Record<string, unknown>)) {
         // Never exempt arbitrary token/ticket strings from redaction.
+        if (!depth && key === 'trust_source') {
+          const text = typeof item === 'string' && TRUST_SOURCES.get(item)
+          if (text) rows.push({ label: '可信验证依据', value: text })
+          continue
+        }
         if (!depth && key === 'ticket_rotation') {
           const text = ticketRotationLabel(item)
           if (text) rows.push({ label: '登录票据轮换', value: text })

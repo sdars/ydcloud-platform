@@ -122,9 +122,58 @@ class WorkerTests(unittest.TestCase):
         self.assertTrue(self.run_request("status")["data"]["state"]["auth_required"])
 
     def test_worker_error_closes_transport(self):
-        with patch("requests.Session.close", autospec=True) as close, self.assertRaises(FileNotFoundError):
-            self.run_request("keepalive-tick", account_id="missing")
+        with patch("requests.Session.close", autospec=True) as close, patch.object(
+            bridge, "public_desktop_status", side_effect=RuntimeError("fixture")
+        ), self.assertRaises(RuntimeError):
+            self.run_request("keepalive-tick")
         close.assert_called_once()
+
+    def test_partial_runtime_does_not_regenerate_or_start_transport_even_after_restart(self):
+        self._registered()
+        for folder in ("accounts", "devices", "state"):
+            target = self.runtime / folder / "sample.json"
+            original = target.read_bytes()
+            for damaged in (None, b"{}", b"{", b'[]'):
+                with self.subTest(folder=folder, damaged=damaged):
+                    if damaged is None:
+                        target.unlink()
+                    else:
+                        target.write_bytes(damaged)
+                    before = {p: p.read_bytes() for p in self.runtime.rglob("*.json")}
+                    with patch.object(bridge, "CemHttpTransport") as transport, patch.object(
+                        DeviceProfile, "stable_for_account", side_effect=AssertionError("new profile")
+                    ):
+                        for cmd in ("status", "keepalive-tick", "recover-login", "keepalive-tick"):
+                            result = self.run_request(cmd)
+                            self.assertFalse(result["ok"])
+                            self.assertEqual(result["data"]["auth_reason"], "runtime_incomplete")
+                            self.assertFalse(result["data"]["password_recovery"])
+                            self.assertNotIn(str(self.runtime), str(result))
+                        transport.assert_not_called()
+                        with self.assertRaises(bridge.IncompleteRuntime):
+                            bridge.cmd_init_account(bridge.argparse.Namespace(runtime=self.runtime, account_id="sample"))
+                    self.assertEqual(before, {p: p.read_bytes() for p in self.runtime.rglob("*.json")})
+                    target.write_bytes(original)
+            self.assertTrue(self.run_request("status")["data"]["state"]["has_token"])
+
+    def test_tick_does_not_rewrite_the_saved_profile_or_drop_unknown_fields(self):
+        profile = self.runtime / "devices" / "sample.json"
+        obj = json.loads(profile.read_text())
+        obj["future_schema_field"] = "preserve this on downgrade"
+        profile.write_text(json.dumps(obj))
+        before = profile.read_bytes()
+        with patch.object(ConfigStore, "save_device", side_effect=AssertionError("device write")):
+            self.run_request("keepalive-tick")
+            self.run_request("status")
+        self.assertEqual(before, profile.read_bytes())
+
+    def test_damaged_runtime_does_not_block_local_holder_shutdown(self):
+        (self.runtime / "devices" / "sample.json").unlink()
+        args = bridge.argparse.Namespace(runtime=self.runtime, account_id="sample")
+        for command in (bridge.cmd_stop_session, bridge.cmd_logout):
+            with patch.object(bridge, "stop_desktop_session") as stop, self.assertRaises(bridge.IncompleteRuntime):
+                command(args)
+            stop.assert_called_once_with("sample")
 
     def _registered(self):
         self.account.mode = "persistent"

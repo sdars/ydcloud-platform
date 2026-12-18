@@ -179,6 +179,8 @@ impl Db {
             CREATE INDEX IF NOT EXISTS job_logs_recent ON job_logs(created_at DESC);
             CREATE INDEX IF NOT EXISTS job_logs_account ON job_logs(account_id, created_at DESC);
             CREATE INDEX IF NOT EXISTS job_logs_tenant ON job_logs(tenant_id, created_at DESC);
+            CREATE INDEX IF NOT EXISTS job_logs_trust_success ON job_logs(account_id, tenant_id, created_at DESC)
+                WHERE action='trust_device' AND ok=1;
             CREATE TABLE IF NOT EXISTS settings (
                 key TEXT PRIMARY KEY,
                 value TEXT NOT NULL
@@ -609,6 +611,19 @@ impl Db {
         conn.execute("DELETE FROM settings WHERE key='auto_power_on:' || ?1", params![id])?;
         conn.execute("DELETE FROM cloud_accounts WHERE id=?1", params![id])?;
         Ok(())
+    }
+
+    // Historical evidence only. Never use it to authorize a login. Some
+    // legacy builds marked a verification successful even without a token.
+    pub fn last_trust_login_at(&self, account: &CloudAccount) -> Result<Option<String>> {
+        let conn = self.conn.lock().map_err(|_| anyhow!("db lock"))?;
+        Ok(conn.query_row(
+            "SELECT created_at FROM job_logs WHERE account_id=?1 AND tenant_id=?2
+             AND action='trust_device' AND ok=1
+             AND CASE WHEN json_valid(detail) THEN json_type(detail,'$.has_token')='true' END
+             ORDER BY created_at DESC LIMIT 1",
+            params![account.id, account.tenant_id], |row| row.get(0),
+        ).optional()?)
     }
 
     pub fn add_job_log(

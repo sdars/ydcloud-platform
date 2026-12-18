@@ -25,7 +25,7 @@ from ydcloudpc.builders import (
     normalize_machine_operate,
     session_status_payload,
 )
-from ydcloudpc.config_store import ConfigStore
+from ydcloudpc.config_store import ConfigStore, IncompleteRuntime
 from ydcloudpc.csap import extract_csap_targets, fetch_connect_str
 from ydcloudpc.desktop_session import (
     _read_reconnect_marker,
@@ -50,8 +50,8 @@ from ydcloudpc.recovery import (
 from ydcloudpc.scheduler import CloudPcRunner
 from ydcloudpc.service import (
     AuthenticationRequired, CloudPcProtocolClient, DesktopUnavailable, ProtocolError,
-    check_desktop_ready, confirmed_off, is_ok, power_response_ok, require_authorized, response_error_code,
-    response_message, selected_machine,
+    acknowledged, check_desktop_ready, confirmed_off, is_ok, power_response_ok, require_authorized,
+    response_body, response_error_code, response_message, selected_machine,
 )
 
 
@@ -80,23 +80,32 @@ def load_env(secrets_path: Path) -> CemEnvironment:
 
 def build_client(args: argparse.Namespace):
     runtime = Path(args.runtime)
-    store = ConfigStore(runtime)
+    store = ConfigStore(runtime, create=False)
+    account, device, state = store.load_runtime(args.account_id)
     env = load_env(Path(args.secrets))
     log_dir = Path(args.log_dir) if args.log_dir else None
     transport = CemHttpTransport(env, log_dir=log_dir, timeout=float(args.timeout), retries=2)
     if getattr(args, "cleanup", None) is not None:
         args.cleanup.callback(transport.session.close)
-    account = store.load_account(args.account_id)
-    device = store.load_device(args.account_id)
-    state = store.load_state(args.account_id)
     client = CloudPcProtocolClient(transport, account, device, state)
     return store, client, account, device, state, transport
 
 
 def save_all(store: ConfigStore, account_id: str, account: AccountConfig, device: DeviceProfile, state: SessionState) -> None:
-    store.save_account(account)
+    # Only account creation owns the device file. Round-tripping it on every
+    # tick would discard fields unknown to this version of the platform.
     store.save_device(account_id, device)
+    save_progress(store, account_id, account, state)
+
+
+def save_progress(store: ConfigStore, account_id: str, account: AccountConfig, state: SessionState) -> None:
+    store.save_account(account)
     store.save_state(account_id, state)
+
+
+def _runtime_unavailable(exc: IncompleteRuntime) -> None:
+    out(False, {"action": "auth_required", "auth_reason": "runtime_incomplete",
+                "control_ok": False, "password_recovery": False, "power_state": "unknown"}, str(exc))
 
 
 def _public_status_dict(st: dict[str, Any]) -> dict[str, Any]:
@@ -483,6 +492,7 @@ def _record_desktop_failure(
 def cmd_init_account(args: argparse.Namespace) -> None:
     runtime = Path(args.runtime)
     store = ConfigStore(runtime)
+    store.assert_new_runtime(args.account_id)
     device = DeviceProfile.stable_for_account(args.account_id)
     if args.device_uid:
         device.device_uid = args.device_uid
@@ -534,6 +544,21 @@ def _login_unconfirmed() -> None:
         "登录服务暂不可用，本次登录未确认。未更改原有登录状态。")
 
 
+def _trust_evidence(result) -> dict[str, str]:
+    # A prompt is not proof of a new device, a revoked device, or an expired
+    # registration. Project only the class of evidence, never raw fields.
+    if not result.need_trust:
+        return {}
+    rows = [obj for obj in (result.raw, response_body(result.raw)) if isinstance(obj, dict)]
+    if any(str(obj.get(k, "")).strip() == "30002009" for obj in rows for k in ("errorCode", "code")):
+        return {"trust_source": "code_30002009"}
+    if any(obj.get("needTrust") is True for obj in rows):
+        return {"trust_source": "provider_flag"}
+    if any(obj.get("isCurrentDeviceTrustBeforeLogin") is False for obj in rows):
+        return {"trust_source": "prior_status"}
+    return {"trust_source": "message"}
+
+
 def _complete_login(store, client, args, result, *, automated=False) -> None:
     if result.temporary and not automated:
         _login_unconfirmed()
@@ -568,13 +593,19 @@ def _complete_login(store, client, args, result, *, automated=False) -> None:
         return
     if not ok and not (result.need_trust or result.need_sms):
         message = message if message and message not in {"OK", "成功", "success"} else "未获取新的登录凭据"
+    evidence = _trust_evidence(result)
     if result.need_trust:
-        message = "云端要求可信设备验证，请在控制台完成验证"
+        message = {
+            "code_30002009": "云端要求本次登录完成可信设备验证（30002009）",
+            "provider_flag": "云端要求本次登录完成可信设备验证",
+            "prior_status": "登录前设备未标记为可信，本次登录需人工确认",
+            "message": "云端提示需要可信设备验证，请人工确认",
+        }[evidence["trust_source"]]
     elif result.need_sms:
         message = "云端要求短信验证，请在控制台完成验证"
     elif not ok and automated and not client.ticket_result:
         message = "自动登录未完成，请在控制台检查账号并手动登录"
-    out(ok, {"need_sms": result.need_sms, "need_trust": result.need_trust,
+    out(ok, {"need_sms": result.need_sms, "need_trust": result.need_trust, **evidence,
              **({"action": "auth_required"} if issued_ticket and not ok else {}),
              **_ticket_evidence(client),
              "has_token": ok, "has_ticket": bool(ok and state.access_ticket)},
@@ -630,7 +661,7 @@ def cmd_send_sms(args: argparse.Namespace) -> None:
     if args.code_type in {"login", "trust", "twoFactorAuth"} and _already_waiting(client):
         return
     resp = client.send_sms(args.code_type, args.mobile)
-    out(is_ok(resp), {}, str(redact(response_message(resp)))[:200])
+    out(acknowledged(resp), {}, str(redact(response_message(resp)))[:200])
 
 
 def cmd_sms_login(args: argparse.Namespace) -> None:
@@ -671,7 +702,7 @@ def _require_session(store, client, args) -> None:
 
 
 def cmd_discover(args: argparse.Namespace) -> None:
-    store, client, account, device, state, _ = build_client(args)
+    store, client, account, _, state, _ = build_client(args)
     try:
         _require_session(store, client, args)
         machines = client.discover_machines()
@@ -685,7 +716,7 @@ def cmd_discover(args: argparse.Namespace) -> None:
         account.machine_name = str(m.get("machineName") or "") or account.machine_name
         account.instance_id = str(m.get("instanceId") or "") or account.instance_id
         account.resource_pool_uid = str(m.get("resourcePoolUid") or "") or account.resource_pool_uid
-    save_all(store, args.account_id, account, device, state)
+    save_progress(store, args.account_id, account, state)
     out(True, {**_ticket_evidence(client), "machines": machines, "selected": {
         "machine_id": account.machine_id,
         "machine_name": account.machine_name,
@@ -695,8 +726,8 @@ def cmd_discover(args: argparse.Namespace) -> None:
 
 
 def cmd_select_machine(args: argparse.Namespace) -> None:
-    store = ConfigStore(args.runtime)
-    account = store.load_account(args.account_id)
+    store = ConfigStore(args.runtime, create=False)
+    account, _, _ = store.load_runtime(args.account_id)
     if args.machine_id:
         # The control plane sends a complete replacement, including empty
         # strings. Never carry an old pool or instance over to a new target.
@@ -781,9 +812,7 @@ def cmd_status(args: argparse.Namespace) -> None:
     # A dashboard refresh must never perform a network operation or rewrite
     # account state. Login and tick commands already own state transitions.
     store = ConfigStore(args.runtime, readonly=True)
-    account = store.load_account(args.account_id)
-    device = store.load_device(args.account_id)
-    state = store.load_state(args.account_id)
+    account, device, state = store.load_runtime(args.account_id)
     info = {
         "account": account.__dict__ if hasattr(account, "__dict__") else account,
         "device": device.to_json(),
@@ -889,12 +918,13 @@ def cmd_stop_session(args: argparse.Namespace) -> None:
     fail before ServerHello.  ``stop_desktop_session`` sends the CMSS
     disconnect-vm record before SIGTERM; the CEM connectId is then released.
     """
-    store, client, account, device, state, transport = build_client(args)
     stop_result = {"ok": False}
     try:
         stop_result = stop_desktop_session(args.account_id)
     except Exception as exc:
         stop_result = {"ok": False, "message": f"{type(exc).__name__}: {exc}"}
+    # Even if the mount is damaged we must still stop the local holder.
+    store, _, _, _, state, transport = build_client(args)
     release_ok = not state.last_connect_id
     release_http_status = 0
     if state.last_connect_id and state.access_token and not state.auth_required:
@@ -997,7 +1027,7 @@ def cmd_keepalive_tick(args: argparse.Namespace) -> None:
             return
 
         if state.auth_required or not (state.access_token or state.access_ticket):
-            save_all(store, args.account_id, account, device, state)
+            save_progress(store, args.account_id, account, state)
             out(False, {"action": "auth_required", "needs_login": not state.auth_required,
                         "password_recovery": state.password_recovery_allowed, "power_state": "unknown",
                         "connect_id": state.last_connect_id, **_close_evidence(args.runtime)}, "请完成云账号登录")
@@ -1027,7 +1057,7 @@ def cmd_keepalive_tick(args: argparse.Namespace) -> None:
                     raise
                 state.auth_refresh_pending = False
                 action, delay, outcome, message = _auto_boot(store, client, device_info)
-                save_all(store, args.account_id, account, device, state)
+                save_progress(store, args.account_id, account, state)
                 out(False, {"mode": mode, "action": action, "power_state": "powered_off",
                             **_ticket_evidence(client),
                             "auto_power_on": outcome, "retry_after": delay,
@@ -1048,7 +1078,7 @@ def cmd_keepalive_tick(args: argparse.Namespace) -> None:
                 # The live CAG holder is authoritative.  A CEM reporting
                 # outage must not tear down a healthy desktop.
                 _mark_desktop_success(client.state, account.machine_id, ds, control_ok)
-                save_all(store, args.account_id, account, device, client.state)
+                save_progress(store, args.account_id, account, client.state)
                 out(True, {
                     "mode": mode,
                     "action": "heartbeat",
@@ -1072,7 +1102,7 @@ def cmd_keepalive_tick(args: argparse.Namespace) -> None:
             release_info = {"ok": True, "http_status": release_http_status}
             client.state.last_connect_id = None
             client.state.client_connect_id = None
-            save_all(store, args.account_id, account, device, client.state)
+            save_progress(store, args.account_id, account, client.state)
 
         result = runner.connect_once()
         ds = public_desktop_status(args.account_id)
@@ -1088,7 +1118,7 @@ def cmd_keepalive_tick(args: argparse.Namespace) -> None:
             control_ok = is_ok(resp)
             control_message = response_message(resp) if not control_ok else ""
             _mark_desktop_success(client.state, account.machine_id, ds, control_ok)
-            save_all(store, args.account_id, account, device, client.state)
+            save_progress(store, args.account_id, account, client.state)
             out(True, {
                 "mode": mode,
                 "action": "connect_hold",
@@ -1138,7 +1168,7 @@ def cmd_keepalive_tick(args: argparse.Namespace) -> None:
             # the desktop and retry only the CEM session next tick.
             failure["kind"] = "cem_session_failed"
 
-        save_all(store, args.account_id, account, device, client.state)
+        save_progress(store, args.account_id, account, client.state)
         retry_after = max(1, min(3600, math.ceil(float(client.state.desktop_retry_at or 0.0) - time.time())))
         message = failure.get("reason") or "desktop session not ready"
         out(False, {
@@ -1160,14 +1190,14 @@ def cmd_keepalive_tick(args: argparse.Namespace) -> None:
         # No binding is not evidence that the provider accepted a new token.
         if device_info is not None:
             state.auth_refresh_pending = False
-        save_all(store, args.account_id, account, device, state)
+        save_progress(store, args.account_id, account, state)
         out(False, {"mode": mode, "action": exc.action, "connect_id": state.last_connect_id,
                     **_ticket_evidence(client),
                     **_close_evidence(args.runtime),
                     "retry_after": 300 if exc.action in {"powered_off", "machine_missing"} else 30}, str(exc))
     except (ProtocolError, RequestException, TimeoutError, ConnectionError) as exc:
         # A control-plane error does not imply a dead holder or lost registration.
-        save_all(store, args.account_id, account, device, state)
+        save_progress(store, args.account_id, account, state)
         if _deferred_exchange(client):
             return
         out(False, {"mode": mode, "action": "control_error", "control_ok": False,
@@ -1185,7 +1215,7 @@ def cmd_keepalive_tick(args: argparse.Namespace) -> None:
             time.time(),
             args=args,
         )
-        save_all(store, args.account_id, account, device, client.state)
+        save_progress(store, args.account_id, account, client.state)
         retry_after = max(1, min(3600, math.ceil(float(client.state.desktop_retry_at or 0.0) - time.time())))
         out(False, {
             "mode": mode,
@@ -1200,8 +1230,8 @@ def cmd_keepalive_tick(args: argparse.Namespace) -> None:
 
 
 def cmd_update_account(args: argparse.Namespace) -> None:
-    store = ConfigStore(args.runtime)
-    account = store.load_account(args.account_id)
+    store = ConfigStore(args.runtime, create=False)
+    account, _, _ = store.load_runtime(args.account_id)
     if getattr(args, "settings", None):
         apply_settings(account, args)
     elif args.mode:
@@ -1215,11 +1245,11 @@ def cmd_update_account(args: argparse.Namespace) -> None:
 
 
 def cmd_logout(args: argparse.Namespace) -> None:
-    store, client, account, device, state, _ = build_client(args)
     try:
         stop_desktop_session(args.account_id)
     except Exception:
         pass
+    store, client, account, _, state, _ = build_client(args)
     try:
         if client.state.last_connect_id:
             from ydcloudpc.builders import connect_item, session_status_payload, UPDATE_SESSION_STATUS_PATH
@@ -1242,7 +1272,7 @@ def cmd_logout(args: argparse.Namespace) -> None:
     client.state.auth_required = True
     client.state.password_recovery_allowed = False
     client.state.auth_refresh_pending = False
-    save_all(store, args.account_id, account, device, client.state)
+    save_progress(store, args.account_id, account, client.state)
     out(True, {"logged_out": True})
 
 
@@ -1264,7 +1294,10 @@ def worker_request(line: str, secrets: str) -> None:
             operate=request.get("operate") or "",
             cleanup=cleanup, password=request.pop("password", "") if command is cmd_recover_login else "",
         )
-        command(args)
+        try:
+            command(args)
+        except IncompleteRuntime as exc:
+            _runtime_unavailable(exc)
     # Commit exactly one reply only after request-specific cleanup succeeds.
     lines = response.getvalue().split("\n")
     if len(lines) != 2 or lines[1] or not lines[0]:
@@ -1401,6 +1434,9 @@ def main() -> int:
             "logout": cmd_logout,
         }[args.cmd](args)
         return 0
+    except IncompleteRuntime as exc:
+        _runtime_unavailable(exc)
+        return 1
     except (RequestException, TimeoutError, ConnectionError) as exc:
         if args.cmd in {"password-login", "sms-login", "trust-device", "two-factor"}:
             _login_unconfirmed()

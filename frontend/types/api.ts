@@ -138,6 +138,7 @@ export interface ProtocolState {
 }
 
 export interface ProtocolData {
+  auth_reason?: string
   account?: Record<string, unknown>
   device?: Record<string, unknown>
   state?: ProtocolState
@@ -152,6 +153,7 @@ export interface ProtocolEnvelope {
 
 export interface AccountDetailPayload {
   account: CloudAccount
+  last_trust_login_at?: string | null
   protocol: ProtocolEnvelope | null
 }
 
