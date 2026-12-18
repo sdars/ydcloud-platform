@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+- Distinguish access credential exchange from observed cloud login ticket rotation.
+  Preserve the original receipt time for echoes, reject negative acknowledgements
+  and keep exchange events separate from routine heartbeat summaries.
+
 ## v1.0.10 — 2026-12-17
 
 - Resume partial TLS reads after timeouts without losing record boundaries or consuming the next record.

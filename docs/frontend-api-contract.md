@@ -189,7 +189,7 @@ id, tenant_id, account_id, action, ok, message, detail, created_at
 `protocol.data` can contain:
 
 ```text
-account, device, state {has_token,has_ticket,auth_required,login_pending,token_age_sec?,ticket_age_sec?,ticket_retry_at?,mobile,server_login_uid,
+account, device, state {has_token,has_ticket,auth_required,login_pending,token_age_sec?,ticket_age_sec?,ticket_rotation?,ticket_retry_at?,mobile,server_login_uid,
 last_connect_id,client_login_uid}, desktop {connected,auth_stage,step2_code,
 tls,ice_sent,proxy_mode,main_linked,ticket_ok,main_init_seen,agent_logon_sent,
 agent_logon_state,channels_list_seen,auth_complete,display_mode,
@@ -241,6 +241,11 @@ the underlying value in a debug details drawer.
 
 When present, `detail.auth_reason` describes the first authentication rejection.
 `detail.ticket_result` describes the separate ticket exchange (or why it was skipped).
+`renewed` means an access credential was received, not that the ticket was extended.
+Optional `detail.ticket_rotation` distinguishes `rotated` (different ticket), `unchanged`
+(same ticket), and `not_returned` (no usable ticket in the exchange response).
+`protocol.data.state.ticket_rotation` reports that observation for the currently held
+credentials only. Omit unknown values. `desktop.ticket_ok` concerns a different channel.
 `detail.token_age_sec` and `detail.ticket_age_sec` are optional ages since receipt,
 not TTLs. Use only known diagnostic labels and numeric durations; never render raw
 credential fields or service responses. The current account status remains authoritative.

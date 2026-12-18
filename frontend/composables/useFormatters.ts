@@ -113,14 +113,21 @@ const AUTH_DIAGNOSTICS = new Map<string, string>([
   ['trust', '需要可信设备验证'], ['sms', '需要短信验证'], ['login_required', '需要登录'],
   ['missing_ticket', '无可用票据'], ['missing_token', '未签发有效访问凭据'],
   ['unconfirmed', '请求结果未确认'], ['unconfirmed_rejected', '新凭据未通过首次确认'],
-  ['renewed', '已换取新凭据'], ['rejected', '换票被拒绝'], ['skipped', '未尝试'],
+  ['renewed', '已取得访问凭据'], ['rejected', '换票被拒绝'], ['skipped', '未尝试'],
   ['rate_limited', '云端限流'], ['provider_error', '云端暂不可用'], ['backoff', '等待重试时间']
 ])
+
+function ticketRotationLabel(value: unknown): string {
+  if (value === 'rotated') return '收到新登录票据'
+  if (value === 'unchanged') return '返回原登录票据'
+  if (value === 'not_returned') return '仅返回访问凭据'
+  return ''
+}
 
 const DETAIL_LABELS: Record<string, string> = {
   last_close_kind: '最近断开原因', last_close_at: '最近断开时间', last_close_heartbeats: '断开前心跳数',
   need_sms: '需要短信验证', need_trust: '需要可信设备验证', has_token: '访问凭据',
-  has_ticket: '访问票据', mobile: '绑定手机', verify: '票据换取', raw: '上游响应',
+  has_ticket: '登录票据', mobile: '绑定手机', verify: '票据换取', raw: '上游响应',
   connect_id: '连接标识', desktop: '桌面会话', desktop_start: '桌面启动',
   action: '执行动作', mode: '运行模式', preconnect: '预连接', selected: '已选云桌面',
   machines: '可选云桌面', machine_id: '云桌面标识', machine_name: '云桌面名称',
@@ -132,7 +139,7 @@ const DETAIL_LABELS: Record<string, string> = {
   status: '运行状态', reason: '原因', detail: '详细说明', phase: '阶段',
   has_token_text: '凭据状态', step2_code: '安全握手状态', tls: '加密通道',
   ice_sent: '网络协商', proxy_mode: '代理模式', main_linked: '主链路',
-  ticket_ok: '访问票据', main_init_seen: '主通道初始化', agent_logon_sent: '代理登录已发送',
+  ticket_ok: '桌面通道认证', main_init_seen: '主通道初始化', agent_logon_sent: '代理登录已发送',
   agent_logon_state: '代理登录状态', channels_list_seen: '通道清单',
   auth_complete: '认证完成', display_mode: '画面模式', display_video_bytes: '视频流量',
   display_video_packets: '视频包数', cursor: '光标通道', input_modifiers: '输入状态',
@@ -321,6 +328,11 @@ export function useFormatters() {
       if (rows.length >= 28 || depth > 2 || !value || typeof value !== 'object') return
       for (const [key, item] of Object.entries(value as Record<string, unknown>)) {
         // Never exempt arbitrary token/ticket strings from redaction.
+        if (!depth && key === 'ticket_rotation') {
+          const text = ticketRotationLabel(item)
+          if (text) rows.push({ label: '登录票据轮换', value: text })
+          continue
+        }
         if (!depth && (key === 'auth_reason' || key === 'ticket_result')) {
           const text = typeof item === 'string' && AUTH_DIAGNOSTICS.get(item)
           if (text) rows.push({ label: key === 'auth_reason' ? '首次拒绝原因' : '换票结果', value: text })
@@ -358,6 +370,7 @@ export function useFormatters() {
   return {
     formatDate, relativeTime, statusMeta, actionLabel, channelLabel, modeLabel,
     authTypeLabel, maskPhone, maskIdentity, maskIdentifier, formatBytes, safeText, safeDisplay,
-    accountAttention, accountOnline, loginPaused, cloudLoginState, exchangeNotice, closeKind, desktopStage, detailRows, logSummary
+    accountAttention, accountOnline, loginPaused, cloudLoginState, ticketRotationLabel, exchangeNotice,
+    closeKind, desktopStage, detailRows, logSummary
   }
 }

@@ -16,7 +16,7 @@ from .crypto import build_encrypted_post_body, build_signed_path, decode_encrypt
 from .env_config import CemEnvironment
 from .redaction import redact
 from .service import (CHECK_USER_PASSWORD_PATH, CHECK_VERIFICATION_CODE_PATH, RESOURCE_OPERATE_PATH,
-                      SET_SHUTDOWN_TIME_PATH, TRANSFER_RESOURCE_PATH, VERIFY_ACCESS_TICKET_PATH, auth_reason, is_ok,
+                      SET_SHUTDOWN_TIME_PATH, TRANSFER_RESOURCE_PATH, VERIFY_ACCESS_TICKET_PATH, acknowledged, auth_reason, is_ok,
                       response_error_code)
 
 
@@ -140,7 +140,8 @@ class CemHttpTransport:
             isinstance(item, Mapping) and item.get("connectStatus") is False
             for item in rr.request.get("connectList") or ()
         )
-        ok = 200 <= rr.status_code < 300 and is_ok(rr.response) and not reason
+        accepted = acknowledged(rr.response) if rr.path in _AUTH_PATHS else is_ok(rr.response)
+        ok = 200 <= rr.status_code < 300 and accepted and not reason
         # No new files for normal heartbeats. A disconnect/logout is a rare
         # state transition; keep only non-identifying evidence of its meaning.
         if status_update and ok and not release and rr.request.get("loginStatus") != "0":

@@ -119,12 +119,20 @@ class SessionState:
     power_target: str | None = None
     power_attempt_at: float = 0.0
     power_result: str = ""
-    # A renewed ticket must be accepted before another automatic exchange.
+    # A new access credential must be accepted before another automatic exchange.
     auth_refresh_pending: bool = False
     auth_required: bool = False
     # Only a confirmed expiry can arm a single, normal password sign-in.
     password_recovery_allowed: bool = False
     last_password_recovery_at: float = 0.0
+    # What the issuer returned alongside the current access credential. Never a TTL.
+    ticket_rotation: str = ""
+
+    def clear_credentials(self) -> None:
+        self.access_token = self.access_ticket = None
+        self.token_received_at = self.ticket_received_at = 0
+        self.ticket_rotation = ""
+        self.last_login_response = None
 
     def to_json(self) -> dict[str, Any]:
         return asdict(self)

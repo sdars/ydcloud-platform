@@ -232,6 +232,8 @@ def _auth_rejected(client, cause: AuthenticationRequired) -> tuple[str, str]:
                     and cause.reason != "ticket_invalid" and not client.ticket_result)
     state.password_recovery_allowed = False
     state.access_token = None
+    state.token_received_at = 0
+    state.ticket_rotation = ""
     state.last_login_response = None
     if may_exchange:
         try:
@@ -244,12 +246,14 @@ def _auth_rejected(client, cause: AuthenticationRequired) -> tuple[str, str]:
             return "control_error", "换票暂未成功，保留登录票据并等待退避重试"
         else:
             state.auth_refresh_pending = True
-            return "auth_renewed", "登录凭据已更新，等待下次状态确认"
+            if state.ticket_rotation == "rotated":
+                return "auth_renewed", "已取得访问凭据和新登录票据，等待下次状态确认"
+            return "auth_renewed", "已取得访问凭据，未收到新登录票据，等待下次状态确认"
     elif state.auth_refresh_pending and client.ticket_result in {"", "renewed"}:
         client.ticket_result = "unconfirmed_rejected"
     elif not client.ticket_result:
         client.ticket_result = "missing_ticket" if eligible and not state.access_ticket else "skipped"
-    state.access_ticket = None
+    state.clear_credentials()
     state.auth_refresh_pending = False
     state.auth_required = True
     state.password_recovery_allowed = bool(eligible and _password_recovery_due(state))
@@ -286,10 +290,20 @@ def _close_evidence(runtime: str) -> dict[str, Any]:
         return {}
 
 
+def _rotation_evidence(state: SessionState) -> dict[str, str]:
+    # Never project arbitrary persisted strings or the ticket value itself.
+    if (not state.auth_required and state.access_token and state.access_ticket
+            and state.ticket_rotation in ("rotated", "unchanged", "not_returned")):
+        return {"ticket_rotation": state.ticket_rotation}
+    return {}
+
+
 def _ticket_evidence(client) -> dict[str, Any]:
     if not client.ticket_result:
         return {}
     info = {"ticket_result": client.ticket_result}
+    if client.ticket_result == "renewed":
+        info.update(_rotation_evidence(client.state))
     delay = math.ceil(client.state.ticket_retry_at - time.time())
     if delay > 0:
         info["retry_after"] = delay
@@ -672,7 +686,7 @@ def cmd_discover(args: argparse.Namespace) -> None:
         account.instance_id = str(m.get("instanceId") or "") or account.instance_id
         account.resource_pool_uid = str(m.get("resourcePoolUid") or "") or account.resource_pool_uid
     save_all(store, args.account_id, account, device, state)
-    out(True, {"machines": machines, "selected": {
+    out(True, {**_ticket_evidence(client), "machines": machines, "selected": {
         "machine_id": account.machine_id,
         "machine_name": account.machine_name,
         "instance_id": account.instance_id,
@@ -760,7 +774,7 @@ def cmd_operate(args: argparse.Namespace) -> None:
         state.auth_refresh_pending = False
     store.save_state(args.account_id, state)
     message = str(redact(response_message(resp)))[:200] if accepted else "云端未确认受理设备操作"
-    out(accepted, {"operate": op}, message)
+    out(accepted, {"operate": op, **_ticket_evidence(client)}, message)
 
 
 def cmd_status(args: argparse.Namespace) -> None:
@@ -778,6 +792,7 @@ def cmd_status(args: argparse.Namespace) -> None:
             "auth_required": state.auth_required,
             "login_pending": bool(state.auth_refresh_pending and not state.auth_required),
             **_credential_ages(state),
+            **_rotation_evidence(state),
             **({"ticket_retry_at": state.ticket_retry_at} if _waiting_for_exchange(state) else {}),
             "has_ticket": bool(state.access_ticket and not state.auth_required),
             "mobile": state.mobile,
@@ -1014,6 +1029,7 @@ def cmd_keepalive_tick(args: argparse.Namespace) -> None:
                 action, delay, outcome, message = _auto_boot(store, client, device_info)
                 save_all(store, args.account_id, account, device, state)
                 out(False, {"mode": mode, "action": action, "power_state": "powered_off",
+                            **_ticket_evidence(client),
                             "auto_power_on": outcome, "retry_after": delay,
                             "connect_id": state.last_connect_id, **_close_evidence(args.runtime)}, message)
                 return
@@ -1036,6 +1052,7 @@ def cmd_keepalive_tick(args: argparse.Namespace) -> None:
                 out(True, {
                     "mode": mode,
                     "action": "heartbeat",
+                    **_ticket_evidence(client),
                     "connect_id": client.state.last_connect_id,
                     "desktop": ds,
                     "control_ok": control_ok,
@@ -1075,6 +1092,7 @@ def cmd_keepalive_tick(args: argparse.Namespace) -> None:
             out(True, {
                 "mode": mode,
                 "action": "connect_hold",
+                **_ticket_evidence(client),
                 "connect_id": result.connect_id,
                 "desktop": ds,
                 "desktop_start": desktop,
@@ -1126,6 +1144,7 @@ def cmd_keepalive_tick(args: argparse.Namespace) -> None:
         out(False, {
             "mode": mode,
             "action": "connect_failed",
+            **_ticket_evidence(client),
             # This connectId was released above; never persist it as active.
             "connect_id": None,
             "desktop": ds,
@@ -1143,6 +1162,7 @@ def cmd_keepalive_tick(args: argparse.Namespace) -> None:
             state.auth_refresh_pending = False
         save_all(store, args.account_id, account, device, state)
         out(False, {"mode": mode, "action": exc.action, "connect_id": state.last_connect_id,
+                    **_ticket_evidence(client),
                     **_close_evidence(args.runtime),
                     "retry_after": 300 if exc.action in {"powered_off", "machine_missing"} else 30}, str(exc))
     except (ProtocolError, RequestException, TimeoutError, ConnectionError) as exc:
@@ -1170,6 +1190,7 @@ def cmd_keepalive_tick(args: argparse.Namespace) -> None:
         out(False, {
             "mode": mode,
             "action": "connect_failed" if desktop and not desktop.get("ok") else "error",
+            **_ticket_evidence(client),
             "desktop": status,
             "desktop_start": desktop,
             "connect_id": state.last_connect_id,
@@ -1213,14 +1234,11 @@ def cmd_logout(args: argparse.Namespace) -> None:
             )
     except Exception:
         pass
-    client.state.access_token = None
-    client.state.access_ticket = None
-    client.state.token_received_at = client.state.ticket_received_at = 0
+    client.state.clear_credentials()
     client.state.ticket_retry_at = client.state.ticket_fail_streak = 0
     client.state.last_connect_id = None
     client.state.server_login_uid = None
     client.state.code = client.state.refresh_code = None
-    client.state.last_login_response = None
     client.state.auth_required = True
     client.state.password_recovery_allowed = False
     client.state.auth_refresh_pending = False

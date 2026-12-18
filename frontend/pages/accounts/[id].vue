@@ -19,7 +19,7 @@ const auth = useAuth()
 const toast = useToast()
 const {
   formatDate, relativeTime, statusMeta, modeLabel, authTypeLabel, maskIdentity,
-  loginPaused, cloudLoginState, exchangeNotice, closeKind, maskIdentifier, maskPhone, formatBytes, channelLabel, desktopStage, actionLabel, logSummary, safeText, safeDisplay
+  loginPaused, cloudLoginState, ticketRotationLabel, exchangeNotice, closeKind, maskIdentifier, maskPhone, formatBytes, channelLabel, desktopStage, actionLabel, logSummary, safeText, safeDisplay
 } = useFormatters()
 
 const accountId = computed(() => String(route.params.id || ''))
@@ -72,6 +72,7 @@ const protocol = computed(() => detail.value?.protocol || null)
 const protocolData = computed(() => protocol.value?.data || null)
 const desktop = computed<ProtocolDesktopStatus | null>(() => protocolData.value?.desktop || null)
 const protocolState = computed(() => protocolData.value?.state || null)
+const rotationLabel = computed(() => ticketRotationLabel(protocolState.value?.ticket_rotation))
 const tenantName = computed(() => {
   if (!account.value || !auth.isAdmin.value) return ''
   return safeDisplay(tenants.value.find((tenant) => tenant.id === account.value?.tenant_id)?.display_name || '未知租户')
@@ -91,7 +92,7 @@ const hasMachine = computed(() => Boolean(account.value?.machine_id))
 
 const gateItems = computed(() => [
   { label: '访问凭据', ok: Boolean(protocolState.value?.has_token) },
-  { label: '访问票据', ok: Boolean(protocolState.value?.has_ticket) },
+  { label: '登录票据', ok: Boolean(protocolState.value?.has_ticket) },
   { label: '安全通道', ok: Boolean(desktop.value?.tls) },
   { label: '主链路', ok: Boolean(desktop.value?.main_linked) },
   { label: '认证完成', ok: Boolean(desktop.value?.auth_complete) },
@@ -675,7 +676,8 @@ usePoll(() => {
               <div v-if="protocolState?.has_token && protocolState.token_age_sec != null"><dt>取得凭据至今</dt><dd>{{ Math.floor(protocolState.token_age_sec / 60) }} 分钟</dd></div>
               <div v-if="protocolState?.has_ticket && protocolState.ticket_age_sec != null"><dt>取得票据至今</dt><dd>{{ Math.floor(protocolState.ticket_age_sec / 60) }} 分钟</dd></div>
               <div><dt>访问凭据</dt><dd>{{ protocolState?.has_token ? '已获取' : '未获取' }}</dd></div>
-              <div><dt>访问票据</dt><dd>{{ protocolState?.has_ticket ? '已获取' : '未获取' }}</dd></div>
+              <div><dt>登录票据</dt><dd>{{ protocolState?.has_ticket ? '已获取' : '未获取' }}</dd></div>
+              <div v-if="rotationLabel"><dt>最近一次换票</dt><dd>{{ rotationLabel }}</dd></div>
               <div><dt>绑定手机</dt><dd>{{ protocolState?.mobile ? maskPhone(protocolState.mobile) : '未返回' }}</dd></div>
               <div><dt>最近连接</dt><dd>{{ account.connect_id ? maskIdentifier(account.connect_id) : '尚无连接' }}</dd></div>
               <div><dt>协议返回</dt><dd>{{ protocol?.ok ? '状态正常' : (safeText(protocol?.message) || '暂无协议响应') }}</dd></div>

@@ -68,7 +68,7 @@ def auth_reason(response: Any) -> str:
     if body is not response:
         message += " " + response_message(body)
     message = message.lower().replace(" ", "")
-    issued = bool(_credential(body, "accessToken", "token", "accessTicket", "ticket")) and is_ok(response)
+    issued = bool(_credential(body, "accessToken", "token", "accessTicket", "ticket")) and acknowledged(response)
     # An explicit challenge overrides expiry, even in an HTTP 401. A historical
     # before-login flag alone does not revoke a successful issuance.
     if ("30002009" in codes or any(obj.get("needTrust") is True for obj in (response, body))
@@ -134,9 +134,9 @@ def _power_flags(rows):
             for key in ("resourceStatus", "resourceStatusCn", "machineStatus") if str(m[key]).strip()}
 
 
-def power_response_ok(response: Any) -> bool:
-    """A success envelope cannot override an explicit negative resource result."""
-    if not is_ok(response) or auth_denied(response):
+def acknowledged(response: Any) -> bool:
+    """An outer success cannot override an explicit negative result."""
+    if not is_ok(response):
         return False
     for envelope in (response, response_body(response)):
         if envelope is False:
@@ -148,6 +148,10 @@ def power_response_ok(response: Any) -> bool:
         if str(envelope.get("state", "")).strip().lower() in {"error", "exception", "failed", "false"}:
             return False
     return True
+
+
+def power_response_ok(response: Any) -> bool:
+    return acknowledged(response) and not auth_denied(response)
 
 
 def confirmed_off(response: Any, account: AccountConfig) -> bool:
@@ -234,16 +238,15 @@ class CloudPcProtocolClient:
         if (not decision and not trust and (code in {"408", "429"} or
                 (len(code) == 3 and code.isdigit() and code.startswith("5")))):
             return LoginResult(False, self.state, None, message="登录服务暂不可用", temporary=True)
-        accepted = is_ok(resp) and not (trust or decision)
-        self.state.access_token = self.state.access_ticket = None
-        self.state.token_received_at = self.state.ticket_received_at = 0
+        accepted = acknowledged(resp) and not (trust or decision)
         self._reset_ticket_retry()
-        self.state.last_login_response = None
+        if accepted:
+            self._accept_credentials(body)
+        else:
+            self.state.clear_credentials()
         if trust or sms or accepted:
             self.state.code = self.state.refresh_code = None
             self._update_state_from_response(resp, login=True)
-        if accepted:
-            self._accept_credentials(body)
         success = accepted and bool(self.state.access_token or self.state.access_ticket)
         return LoginResult(ok=success, state=self.state, raw=resp, need_sms=trust or sms,
                            need_trust=trust, message=message)
@@ -291,16 +294,28 @@ class CloudPcProtocolClient:
         resp = self.transport.post(TRUST_DEVICE_PATH, payload).response
         return self._login_response(resp, verification=True)
 
-    def _accept_credentials(self, body: Mapping[str, Any]) -> None:
-        """Only login and ticket issuance can change the account credentials."""
+    def _accept_credentials(self, body: Mapping[str, Any], *, exchange: bool = False) -> None:
+        """Apply one accepted issuance. An echo is not evidence of a new ticket."""
         now = int(time.time())
         token = _credential(body, "accessToken", "token")
         ticket = _credential(body, "accessTicket", "ticket")
-        if token:
-            self.state.access_token = token
-            self.state.token_received_at = now
-        # A token-only reply does not extend the lifetime of the login ticket.
-        if ticket and ticket != self.state.access_ticket:
+        self.state.last_login_response = None
+        self.state.access_token = token
+        self.state.token_received_at = now if token else 0
+        self.state.ticket_rotation = ""
+        if exchange:
+            if not ticket:
+                self.state.ticket_rotation = "not_returned"
+            elif ticket == self.state.access_ticket:
+                self.state.ticket_rotation = "unchanged"
+            else:
+                self.state.ticket_rotation = "rotated"
+        # A separate login cannot inherit an omitted ticket. A successful
+        # token-only exchange, on the other hand, keeps the original receipt.
+        if ticket is None and not exchange:
+            self.state.access_ticket = None
+            self.state.ticket_received_at = 0
+        elif ticket and ticket != self.state.access_ticket:
             self.state.access_ticket = ticket
             self.state.ticket_received_at = now
 
@@ -345,27 +360,27 @@ class CloudPcProtocolClient:
         if reason:
             self._reset_ticket_retry()
             self.ticket_result = reason
-            self.state.access_token = self.state.access_ticket = None
-            self.state.last_login_response = None
-        elif is_ok(resp):
+            self.state.clear_credentials()
+        elif acknowledged(resp):
             self._reset_ticket_retry()
             body = response_body(resp)
             if not isinstance(body, Mapping) or not _credential(body, "accessToken", "token"):
-                self.state.access_ticket = None
+                self.state.clear_credentials()
                 self.ticket_result = "missing_token"
                 raise AuthenticationRequired("换票响应缺少有效访问凭据，请手动确认登录", reason=self.ticket_result)
-            self._accept_credentials(body)
+            self._accept_credentials(body, exchange=True)
             self._update_state_from_response(resp, login=True)
+            # Backwards-compatible exchange result, not a ticket rotation claim.
             self.ticket_result = "renewed"
         else:
             code = response_error_code(resp)
             if code == "429":
                 self.ticket_result = "rate_limited"
-            elif not code or (len(code) == 3 and code.startswith("5")) or code == "408":
+            elif (not code and not is_ok(resp)) or (len(code) == 3 and code.startswith("5")) or code == "408":
                 self.ticket_result = "provider_error"
             else:
                 self.ticket_result = "rejected"
-                self.state.access_ticket = None
+                self.state.clear_credentials()
                 self._reset_ticket_retry()
             if self.ticket_result in {"rate_limited", "provider_error"}:
                 self._defer_ticket(reply)

@@ -342,6 +342,25 @@ fn only_consecutive_healthy_heartbeats_are_aggregated() {
     assert_eq!(rows[0].detail["heartbeat_count"], 1);
 }
 
+#[test]
+fn deferred_exchange_is_not_folded_into_ordinary_heartbeats() {
+    let f = Fixture::new();
+    let db = &f.state.db;
+    for exchanged in [false, true, false, false] {
+        let mut detail = json!({"action":"heartbeat","control_ok":true,"connect_id":"test"});
+        if exchanged {
+            detail["ticket_result"] = json!("renewed");
+            detail["ticket_rotation"] = json!("rotated");
+        }
+        db.add_job_log("test", "sample", "keepalive", true, "tick", detail).unwrap();
+    }
+    let rows = db.list_job_logs(None, Some("sample"), 20).unwrap();
+    assert_eq!(rows.len(), 3);
+    assert_eq!(rows[0].detail["heartbeat_count"], 2);
+    assert_eq!(rows[1].detail["ticket_rotation"], "rotated");
+    assert_eq!(rows[2].detail["heartbeat_count"], 1);
+}
+
 fn bridge_result(ok: bool, data: Value) -> BridgeResult {
     BridgeResult { ok, data, message: "test".into() }
 }

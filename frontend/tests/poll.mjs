@@ -39,6 +39,16 @@ const auth = fmt.detailRows({ auth_reason: 'token_invalid', ticket_result: 'unau
 assert.deepEqual(auth.map(item => item.value), ['访问凭据失效', '云端拒绝（401，未说明原因）', '27 小时 17 分钟'])
 assert.deepEqual(fmt.detailRows({ auth_reason: 'private', ticket_result: 'private', token_age_sec: 'private', accessToken: 'private' }), [])
 
+for (const [key, text] of [['rotated', '收到新登录票据'], ['unchanged', '返回原登录票据'], ['not_returned', '仅返回访问凭据']]) {
+  assert.equal(fmt.ticketRotationLabel(key), text)
+  assert.deepEqual(fmt.detailRows({ ticket_result: 'renewed', ticket_rotation: key }).map(row => row.value),
+    ['已取得访问凭据', text])
+}
+for (const bad of [undefined, null, 'secret', 'constructor', { accessTicket: 'secret' }]) {
+  assert.equal(fmt.ticketRotationLabel(bad), '')
+  assert.deepEqual(fmt.detailRows({ ticket_rotation: bad }), [])
+}
+
 assert.equal(fmt.cloudLoginState('control_error', { has_token: true }), '保留登录凭据，上报暂不可用')
 assert.equal(fmt.cloudLoginState('powered_off', { has_token: true }), '已取得登录凭据')
 assert.equal(fmt.cloudLoginState('online', null), '暂时无法读取登录状态')

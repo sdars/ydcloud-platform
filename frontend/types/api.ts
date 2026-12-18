@@ -128,6 +128,7 @@ export interface ProtocolState {
   login_pending?: boolean
   token_age_sec?: number
   ticket_age_sec?: number
+  ticket_rotation?: 'rotated' | 'unchanged' | 'not_returned'
   ticket_retry_at?: number
   has_ticket?: boolean
   mobile?: string | null

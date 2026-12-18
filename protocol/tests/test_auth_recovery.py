@@ -172,6 +172,108 @@ class AuthBoundaries(unittest.TestCase):
         self.assertGreater(self.state.ticket_received_at, 10)
         self.assertIsNone(self.state.last_login_response)
 
+    def test_exchange_rotation_is_persisted_without_guessing_from_token_success(self):
+        for ticket, expected in [(None, "not_returned"), ("unchanged-fixture", "unchanged"),
+                                 ("replacement-fixture", "rotated")]:
+            with self.subTest(expected=expected):
+                self.transport.reset_mock()
+                state = SessionState(access_token="old", access_ticket="unchanged-fixture", ticket_received_at=100)
+                bridge.save_all(self.store, "fixture", self.account, self.device, state)
+                self.reload_login()
+                body = {"accessToken": "access-fixture"}
+                if ticket:
+                    body["accessTicket"] = ticket
+                self.transport.post.side_effect = [reply(DENIED), reply({**OK, "body": body})]
+                with patch.object(bridge.time, "time", return_value=1000):
+                    result = self.run_cmd()
+                self.assertEqual(result["data"]["action"], "auth_renewed")
+                self.reload_login()
+                self.assertEqual(self.state.access_ticket, ticket or "unchanged-fixture")
+                self.assertEqual(self.state.ticket_received_at, 1000 if expected == "rotated" else 100)
+                with patch.object(bridge.time, "time", return_value=1020):
+                    status = self.run_cmd(bridge.cmd_status)["data"]["state"]
+                self.assertEqual(status["ticket_age_sec"], 20 if expected == "rotated" else 920)
+                self.assertEqual(status["token_age_sec"], 20)
+                self.assertEqual(status.get("ticket_rotation"), expected)
+                self.assertEqual(result["data"].get("ticket_rotation"), expected)
+                self.assertNotIn("-fixture", str((result, status)))
+                self.assertEqual(self.transport.post.call_count, 2)
+
+    def test_rotation_after_backoff_is_reported_once_and_does_not_retry_login(self):
+        self.state.last_connect_id = "existing"
+        bridge.save_all(self.store, "fixture", self.account, self.device, self.state)
+        self.transport.post.side_effect = [reply(DENIED), reply({"errorCode": 429}),
+            reply({**OK, "body": {"accessToken": "access-fixture", "accessTicket": "replacement-fixture"}}),
+            reply(OK), reply(OK)]
+        with patch.object(bridge.time, "time", return_value=1000):
+            first = self.run_cmd(desktop=LIVE)["data"]
+        self.assertEqual(first["action"], "ticket_pending")
+        self.assertNotIn("ticket_rotation", first)
+        self.reload_login()
+        with patch.object(bridge.time, "time", return_value=1031):
+            result = self.run_cmd(desktop=LIVE)["data"]
+        self.reload_login()
+        self.assertEqual(self.state.access_ticket, "replacement-fixture")
+        self.assertEqual(self.state.ticket_received_at, 1031)
+        self.assertEqual(result.get("ticket_rotation"), "rotated")
+        self.assertNotIn("-fixture", str(result))
+        self.assertNotIn("ticket_rotation", self.run_cmd(desktop=LIVE)["data"])
+        self.assertEqual(self.paths, [builders.UPDATE_SESSION_STATUS_PATH, service.VERIFY_ACCESS_TICKET_PATH,
+                         service.VERIFY_ACCESS_TICKET_PATH, builders.UPDATE_SESSION_STATUS_PATH,
+                         builders.UPDATE_SESSION_STATUS_PATH])
+
+    def test_rotation_rejects_a_negative_ack_inside_a_success_envelope(self):
+        for negative in ({"success": False}, {"state": "FAILED"}):
+            with self.subTest(negative=negative):
+                self.state = SessionState(access_ticket="old")
+                self.store.save_state("fixture", self.state)
+                self.reload_login()
+                self.transport.post.return_value = reply({**OK, "body": {**negative,
+                    "accessToken": "invalid-fixture", "accessTicket": "invalid-fixture"}})
+                with self.assertRaises(service.AuthenticationRequired):
+                    self.client.require_session()
+                self.assertFalse(self.state.access_token or self.state.access_ticket)
+                self.assertEqual(self.client.ticket_result, "rejected")
+
+    def test_rotation_echo_at_interactive_login_does_not_reset_receipt_age(self):
+        self.state.ticket_received_at = 100
+        bridge.save_all(self.store, "fixture", self.account, self.device, self.state)
+        self.transport.post.return_value = reply({**OK, "body": {"accessToken": "access-fixture",
+                                                                "accessTicket": "ticket"}})
+        with patch.object(bridge.time, "time", return_value=1000):
+            self.assertTrue(self.run_cmd(bridge.cmd_sms_login)["ok"])
+        self.reload_login()
+        self.assertEqual(self.state.ticket_received_at, 100)
+        self.assertNotIn("ticket_rotation", self.run_cmd(bridge.cmd_status)["data"]["state"])
+
+    def test_rotation_is_not_reused_across_login_logout_and_revocation(self):
+        self.state.ticket_rotation = "rotated"
+        self.state.ticket_received_at = 100
+        bridge.save_all(self.store, "fixture", self.account, self.device, self.state)
+        self.transport.post.return_value = reply({**OK, "body": {"accessToken": "access-fixture"}})
+        self.assertTrue(self.run_cmd(bridge.cmd_sms_login)["ok"])
+        self.reload_login()
+        self.assertFalse(self.state.access_ticket or self.state.ticket_received_at or self.state.ticket_rotation)
+        self.assertNotIn("ticket_rotation", self.run_cmd(bridge.cmd_status)["data"]["state"])
+        self.state.access_ticket = "new-fixture"
+        self.state.ticket_received_at = 200
+        self.state.ticket_rotation = "rotated"
+        self.transport.post.return_value = reply({**DENIED, "message": "ticket失效"})
+        self.assertEqual(self.run_cmd()["data"]["action"], "auth_required")
+        self.reload_login()
+        self.assertFalse(self.state.ticket_rotation or self.state.access_ticket or self.state.ticket_received_at)
+        self.state.ticket_rotation = "rotated"
+        with patch.object(bridge, "stop_desktop_session"):
+            self.run_cmd(bridge.cmd_logout)
+        self.assertFalse(self.store.load_state("fixture").ticket_rotation)
+
+    def test_unknown_rotation_value_is_not_shown_or_inferred(self):
+        for value in ("", "private-fixture", {"ticket": "private-fixture"}):
+            self.state.ticket_rotation = value
+            bridge.save_all(self.store, "fixture", self.account, self.device, self.state)
+            self.assertNotIn("ticket_rotation", self.run_cmd(bridge.cmd_status)["data"]["state"])
+        self.transport.post.assert_not_called()
+
     def test_successful_discovery_confirms_fresh_login_before_desktop_is_connected(self):
         self.state.auth_refresh_pending = True
         self.transport.post.return_value = reply({**OK, "body": {"machineId": "bound"}})

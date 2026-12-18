@@ -623,8 +623,10 @@ impl Db {
         let conn = self.conn.lock().map_err(|_| anyhow!("db lock"))?;
         let now = Utc::now();
         // Collapse only uninterrupted successes for one account in the same
-        // five-minute window. Preserve all failures, transitions and old rows.
+        // five-minute window. A deferred credential exchange can finish on
+        // a healthy heartbeat; preserve that transition as a separate event.
         if ok && action == "keepalive" && detail["action"] == "heartbeat"
+            && detail.get("ticket_result").is_none()
             && detail["control_ok"] == true && detail["warning"].as_str().unwrap_or("").is_empty()
         {
             detail["heartbeat_started_at"] = now.timestamp().into();
@@ -640,6 +642,7 @@ impl Db {
                     let start = last["heartbeat_started_at"].as_i64().unwrap_or(0);
                     if (0..300).contains(&now.timestamp().saturating_sub(start))
                         && last["connect_id"] == detail["connect_id"]
+                        && last.get("ticket_result").is_none()
                         && last["control_ok"] == true && last["action"] == "heartbeat"
                     {
                         detail["heartbeat_started_at"] = start.into();

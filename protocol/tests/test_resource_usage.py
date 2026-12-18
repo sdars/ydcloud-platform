@@ -262,6 +262,16 @@ class WorkerTests(unittest.TestCase):
         self.assertIn("ticket_invalid", {r.get("authReason") for r in rows})
         self.assertNotIn("private", str(rows))
 
+    def test_negative_issuance_ack_does_not_log_success_or_credentials(self):
+        logs = self.root / "logs"
+        tr = CemHttpTransport(bridge.load_env(self.secrets), log_dir=logs)
+        self.addCleanup(tr.session.close)
+        tr._write_log(RealResponse(VERIFY_ACCESS_TICKET_PATH, "", 200, {"accessTicket": "private"},
+            {"code": 200, "body": {"accessToken": "private", "accessTicket": "private", "success": False}}, {}))
+        record = json.loads(next(logs.glob("*.json")).read_text())
+        self.assertIs(record["ok"], False)
+        self.assertNotIn("private", str(record))
+
     def test_unchanged_config_retains_private_permissions(self):
         path = self.store.accounts_dir / "sample.json"
         path.chmod(0o644)
