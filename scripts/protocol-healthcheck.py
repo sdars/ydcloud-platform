@@ -115,8 +115,20 @@ def _enabled_accounts(data_dir: Path):
     uri = (data_dir / "platform.db").resolve().as_uri() + "?mode=ro"
     with closing(sqlite3.connect(uri, uri=True, timeout=2)) as db:
         return db.execute(
-            "SELECT id, status, mode FROM cloud_accounts WHERE enabled=1 ORDER BY id"
+            "SELECT id, status FROM cloud_accounts WHERE enabled=1 ORDER BY id"
         ).fetchall()
+
+
+def _enabled_account_modes(data_dir: Path) -> dict[str, str]:
+    uri = (data_dir / "platform.db").resolve().as_uri() + "?mode=ro"
+    with closing(sqlite3.connect(uri, uri=True, timeout=2)) as db:
+        cols = {row[1] for row in db.execute("PRAGMA table_info(cloud_accounts)").fetchall()}
+        if "mode" not in cols:
+            return {}
+        return {
+            str(row[0]): str(row[1] or "persistent")
+            for row in db.execute("SELECT id, mode FROM cloud_accounts WHERE enabled=1").fetchall()
+        }
 
 
 def main() -> int:
@@ -143,14 +155,17 @@ def main() -> int:
     data_dir = Path(args.data_dir)
     try:
         accounts = _enabled_accounts(data_dir)
+        modes = _enabled_account_modes(data_dir)
     except sqlite3.Error:
         accounts = []
+        modes = {}
         result["failures"].append("cannot read enabled accounts")
     active = len(accounts)
-    for index, (account_id, account_status, account_mode) in enumerate(accounts, 1):
+    for index, (account_id, account_status) in enumerate(accounts, 1):
+        account_mode = modes.get(account_id, "persistent")
         root = data_dir / "runtimes" / account_id
         try:
-            report, failures = _checks(root, mode=account_mode or "persistent", min_uptime=args.min_uptime, max_status_age=args.max_status_age)
+            report, failures = _checks(root, mode=account_mode, min_uptime=args.min_uptime, max_status_age=args.max_status_age)
         except (ValueError, TypeError, OverflowError):
             report, failures = {}, ["invalid holder metadata"]
         report["account_status"] = account_status
