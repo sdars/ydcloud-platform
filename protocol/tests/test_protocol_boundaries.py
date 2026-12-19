@@ -110,7 +110,7 @@ class JsonBoundaryTests(unittest.TestCase):
         self.assertEqual(status, 200)
         self.assertEqual(response["state"], "OK")
         self.assertFalse(transport.payload["connectList"][0]["connectStatus"])
-        self.assertEqual(transport.payload["loginStatus"], "1")
+        self.assertEqual(transport.payload["loginStatus"], "0")
 
 
 class HolderIdentityTests(unittest.TestCase):

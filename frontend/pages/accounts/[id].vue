@@ -94,6 +94,8 @@ const hasMachine = computed(() => Boolean(account.value?.machine_id))
 const gateItems = computed(() => [
   { label: '访问凭据', ok: Boolean(protocolState.value?.has_token) },
   { label: '登录票据', ok: Boolean(protocolState.value?.has_ticket) },
+  { label: '永久可信设备', ok: Boolean(protocolState.value?.device_trusted) },
+  { label: '双向流通道', ok: Boolean(protocolState.value?.double_stream_ok) },
   { label: '安全通道', ok: Boolean(desktop.value?.tls) },
   { label: '主链路', ok: Boolean(desktop.value?.main_linked) },
   { label: '认证完成', ok: Boolean(desktop.value?.auth_complete) },
@@ -185,6 +187,25 @@ async function loadLogs() {
 
 async function refreshAll(initial = false) {
   await Promise.all([load(initial), loadLogs()])
+}
+
+async function refreshSession() {
+  if (!account.value || actionBusy.value) return
+  setBusy('refresh-session')
+  try {
+    const res = await request<{ account: CloudAccount; result?: Record<string, unknown> }>(
+      `/api/accounts/${account.value.id}/refresh-session`,
+      { method: 'POST' }
+    )
+    if (detail.value && res?.account) detail.value.account = res.account
+    toast.success('凭据已刷新', '访问凭据与登录态已同步')
+    await refreshAll(false)
+  } catch (error: unknown) {
+    toast.error('凭据刷新未完成', error instanceof Error ? error.message : '请稍后重试')
+    await load(false)
+  } finally {
+    clearBusy()
+  }
 }
 
 async function connectNow() {
@@ -543,6 +564,11 @@ usePoll(() => {
               <button v-if="account.status === 'need_sms'" class="auth-action auth-action--recommended" type="button" @click="openVerification('two-factor')">
                 <span class="auth-action__icon"><AppIcon name="lock" :size="18" /></span>
                 <span class="auth-action__copy"><strong>双因子验证<span v-if="recommendedVerify === 'two-factor'" class="recommend-badge">建议</span></strong><small>验证双因子短信并完成登录</small></span>
+                <AppIcon name="chevron-right" :size="14" />
+              </button>
+              <button v-if="protocolState?.has_ticket && !loginPaused(account.status)" class="auth-action" type="button" :disabled="Boolean(actionBusy)" @click="refreshSession">
+                <span class="auth-action__icon"><span v-if="actionBusy === 'refresh-session'" class="spinner spinner--dark" /><AppIcon v-else name="refresh" :size="18" /></span>
+                <span class="auth-action__copy"><strong>刷新访问凭据</strong><small>以现有登录票据换取新访问凭据并上报登录态</small></span>
                 <AppIcon name="chevron-right" :size="14" />
               </button>
             </div>

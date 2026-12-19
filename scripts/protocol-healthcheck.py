@@ -23,13 +23,38 @@ def _load_json(path: Path) -> dict[str, Any]:
         return {}
 
 
-def _checks(account_dir: Path, *, min_uptime: int, max_status_age: int) -> tuple[dict[str, Any], list[str]]:
+def _checks(
+    account_dir: Path,
+    *,
+    mode: str = "persistent",
+    min_uptime: int,
+    max_status_age: int,
+) -> tuple[dict[str, Any], list[str]]:
     holder_dir = account_dir / "desktop_holder"
     status_file = holder_dir / "status.json"
     state_file = account_dir / "state" / (account_dir.name + ".json")
     metadata = _load_json(status_file)
     status = metadata.get("status") if isinstance(metadata.get("status"), dict) else {}
     state = _load_json(state_file)
+    if mode == "login_only":
+        hb_at = float(state.get("last_login_heartbeat_at") or 0.0)
+        now = time.time()
+        hb_age = max(0.0, now - hb_at) if hb_at else None
+        report = {
+            "mode": "login_only",
+            "has_token": bool(state.get("access_token") and not state.get("auth_required")),
+            "has_ticket": bool(state.get("access_ticket") and not state.get("auth_required")),
+            "device_trusted": bool(state.get("device_trusted")),
+            "double_stream_ok": bool(state.get("double_stream_ok")),
+            "double_stream_last_event": str(state.get("double_stream_last_event") or ""),
+            "login_heartbeat_age_sec": round(hb_age, 1) if hb_age is not None else None,
+        }
+        failures: list[str] = []
+        if state.get("auth_required") or not state.get("access_token"):
+            failures.append("login required or unavailable")
+        if hb_age is None:
+            failures.append("no confirmed login heartbeat recorded")
+        return report, failures
     now = time.time()
     updated_at = float(metadata.get("updated_at") or 0.0)
     age = max(0.0, now - updated_at) if updated_at else None
@@ -90,7 +115,7 @@ def _enabled_accounts(data_dir: Path):
     uri = (data_dir / "platform.db").resolve().as_uri() + "?mode=ro"
     with closing(sqlite3.connect(uri, uri=True, timeout=2)) as db:
         return db.execute(
-            "SELECT id, status FROM cloud_accounts WHERE enabled=1 ORDER BY id"
+            "SELECT id, status, mode FROM cloud_accounts WHERE enabled=1 ORDER BY id"
         ).fetchall()
 
 
@@ -122,14 +147,15 @@ def main() -> int:
         accounts = []
         result["failures"].append("cannot read enabled accounts")
     active = len(accounts)
-    for index, (account_id, account_status) in enumerate(accounts, 1):
+    for index, (account_id, account_status, account_mode) in enumerate(accounts, 1):
         root = data_dir / "runtimes" / account_id
         try:
-            report, failures = _checks(root, min_uptime=args.min_uptime, max_status_age=args.max_status_age)
+            report, failures = _checks(root, mode=account_mode or "persistent", min_uptime=args.min_uptime, max_status_age=args.max_status_age)
         except (ValueError, TypeError, OverflowError):
             report, failures = {}, ["invalid holder metadata"]
         report["account_status"] = account_status
-        if account_status not in {"online", "connected", "heartbeat_ok"}:
+        expected_statuses = {"login_online"} if account_mode == "login_only" else {"online", "connected", "heartbeat_ok"}
+        if account_status not in expected_statuses:
             failures.append(f"account status: {account_status}")
         report["account"] = f"runtime-{index}"
         report["ok"] = not failures

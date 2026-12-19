@@ -94,7 +94,8 @@ TypeError: Object of type bytes is not JSON serializable
 
 - 区分桌面断开、账号登出和资源关机。离线重连先用原有的一次 `getDeviceInfo`
   检查权限及绑定目标状态，复用结果取 CSAP。正常释放旧登记时只发 `connectStatus=false`、
-  `loginStatus=1`，仅显式登出才报告 `loginStatus=0`。释放未确认则保留登记并退避。
+  `loginStatus=0`（官方线缆值 `"0"` 为在线/登录中，`"1"` 为登出，`"3"` 为静默），仅显式
+  登出才报告 `loginStatus=1` 并调用 `/login/logout` 及 DoubleStream 断连。释放未确认则保留登记并退避。
 - 对凭据过期，已有票据时先按服务商流程换取一次。新凭据仍被拒绝时不再续期；
   HTTP 403、可信认证、短信或其他人工验证、策略拒绝不能触发自动凭据恢复。
   不重放被中断的保活、资源发现或电源操作。由用户在控制台主动完成验证。
@@ -240,6 +241,23 @@ tls_error_kind in {peer_closed_before_server_hello,
 | `YD_FORCED_RECONNECT_SETTLE_SECS` | `150` | 未确认断开/TLS 流失步/强制终止后的静默期（秒） |
 | `YD_TLS_AUTH_BACKOFF_BASE` | `120` | TLS record 认证失败的首次退避（秒） |
 | `YD_BRIDGE_TIMEOUT_SECS` | `300` | 单次协议桥调用的外层超时（秒） |
+
+## 非云桌面登录态保活、可信设备绑定与双向流边界
+
+- 修正 CEM `LoginStatusType` 线缆枚举值：在线心跳与仅释放桌面均发送 `loginStatus="0"`，
+  显式登出发送 `loginStatus="1"` 并调用 `/login/logout`；所有 CEM 请求统一携带设备公共参数 `common_params`。
+- 当短信登录或可信设备验证返回 `accessTicket` 且设备尚未永久信任时，在 `verifyAccessTicket`
+  之前自动调用 `/login/trustOrTemporaryDevice`（`isTemporary=0` 永久可信设备）。若该步骤遇到
+  临时网络错误，不丢弃已签发的 `accessTicket`；支持通过 `/user/getTrustDeviceList` 核查绑定状态。
+- 新增 `login_only` 运行模式（仅登录态保活）：复用现有 Rust 调度器与共享 Python worker，
+  不启动桌面 holder、不要求绑定 `machine_id`，通过 `recordDeviceInfo`（保存 `loginUid` 与
+  `intervalTime`）、`updateSessionStatus(loginStatus="0", connectList=[])` 与有界超时的
+  DoubleStream 双向流检查（`0x12345678` 帧、默认迁移至端口 `8090`、`cmd=3`/`cmd=1`）维持登录态。
+- DoubleStream 收到 `cmd=18`（`AccessTicketInvalid`）时立即记为 `ticket_invalid` 并停止无效换票；
+  收到 `cmd=29`（`AccountUpdate`）时在无退避约束下刷新一次访问凭据。DoubleStream 网络不可达
+  只记录诊断字段，不中断健康的 HTTP 登录态或桌面连接，也不新增轮询定时器或后台子进程。
+- 新增 `POST /api/accounts/:id/refresh-session` 与 `GET /api/accounts/:id/trust-devices`，
+  显式刷新访问凭据并遵守 `ticket_retry_at` 退避。
 
 ## 回归门禁
 

@@ -889,3 +889,50 @@ case "$(cat)" in *fixture-code*fixture-input*) echo '{"ok":true,"data":{}}' ;; e
     let r = f.state.bridge.two_factor(&f.root, "test", "fixture-code", "fixture-input", None).await.unwrap();
     assert!(r.ok);
 }
+
+#[test]
+fn login_only_mode_readiness_log_collapsing_and_recovery_eligibility() {
+    let f = Fixture::new();
+    let db = &f.state.db;
+    let user = db.register_tenant("loginonly", "pass", "LoginOnly").unwrap();
+    let a = db.create_cloud_account(&user.id, "Login Keepalive", "13800001111", "password",
+        "login_only", 60, Some("secret")).unwrap();
+    let now = Utc::now().to_rfc3339();
+    let updated = db.update_cloud_account(&a.id, None, None, None, Some(true), None, None, None, None, None,
+        Some("login_online"), Some(None), Some(Some(now.as_str())), Some(Some(now.as_str())), None).unwrap();
+
+    // Without state file containing access_token, login_only is not ready.
+    assert!(!db.desktops_ready().unwrap());
+
+    // With valid access_token and auth_required=false, login_only is ready without desktop_holder.
+    let state_dir = db.account_runtime_dir(&a.id).join("state");
+    fs::create_dir_all(&state_dir).unwrap();
+    fs::write(state_dir.join(format!("{}.json", a.id)),
+        r#"{"access_token":"tok-live","auth_required":false}"#).unwrap();
+    assert!(db.desktops_ready().unwrap());
+
+    // If auth_required flips true, readiness becomes false immediately.
+    fs::write(state_dir.join(format!("{}.json", a.id)),
+        r#"{"access_token":"tok-live","auth_required":true}"#).unwrap();
+    assert!(!db.desktops_ready().unwrap());
+
+    // tick_status maps login_heartbeat -> login_online.
+    assert_eq!(tick_status(&bridge_result(true, json!({"action":"login_heartbeat","control_ok":true}))), "login_online");
+
+    // Consecutive healthy login_heartbeat logs collapse within 5 minutes.
+    for _ in 0..3 {
+        db.add_job_log(&user.id, &a.id, "keepalive", true, "login_online",
+            json!({"action":"login_heartbeat","control_ok":true,"connect_id":null})).unwrap();
+    }
+    let logs = db.list_job_logs(Some(&user.id), Some(&a.id), 10).unwrap();
+    assert_eq!(logs.len(), 1);
+    assert_eq!(logs[0].detail["heartbeat_count"], 3);
+
+    // password_recovery_requested allows login_only accounts without a bound machine_id.
+    let rejected = bridge_result(false, json!({"action":"auth_required","password_recovery":true}));
+    assert!(password_recovery_requested(&updated, &rejected));
+
+    // dashboard_stats counts login_online as online.
+    let stats = db.dashboard_stats(Some(&user.id)).unwrap();
+    assert_eq!(stats["online_accounts"], 1);
+}

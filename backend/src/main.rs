@@ -451,6 +451,9 @@ async fn api_create_account(
     }
     let auth_type = req.auth_type.unwrap_or_else(|| "password".into());
     let mode = req.mode.unwrap_or_else(|| "periodic".into());
+    if !matches!(mode.as_str(), "periodic" | "persistent" | "login_only") {
+        return err(StatusCode::BAD_REQUEST, "无效的运行模式");
+    }
     let interval = req.interval_seconds.unwrap_or(30).max(5);
     let account = match state.db.create_cloud_account(
         &user.id,
@@ -535,7 +538,8 @@ fn password_recovery_requested(account: &CloudAccount, res: &BridgeResult) -> bo
         && !res.ok && res.data["action"] == "auth_required"
         && res.data["need_sms"] != true && res.data["need_trust"] != true
         && (res.data["needs_login"] == true || (res.data["password_recovery"] == true
-            && account.machine_id.as_deref().is_some_and(|id| !id.is_empty())))
+            && (account.mode == "login_only"
+                || account.machine_id.as_deref().is_some_and(|id| !id.is_empty()))))
 }
 
 fn sync_discovery(state: &AppState, account: &CloudAccount, result: &BridgeResult) -> anyhow::Result<CloudAccount> {
@@ -590,7 +594,7 @@ async fn finish_login(
     let _ = state.db.add_job_log(&account.tenant_id, &account.id, action, success, &res.message, res.data);
     // A bound machine is checked by the next scheduled tick. Interactive
     // verification is completed by the operator, not the scheduler.
-    if success && updated.machine_id.as_deref().unwrap_or("").is_empty() {
+    if success && updated.mode != "login_only" && updated.machine_id.as_deref().unwrap_or("").is_empty() {
         let runtime = state.db.account_runtime_dir(&account.id);
         if let Ok(discovery) = state.bridge.discover(&runtime, &account.id, true).await {
             let account = sync_discovery(state, &updated, &discovery).map_err(|e| e.to_string())?;
@@ -689,11 +693,17 @@ async fn api_update_account(
     if let Err(e) = ensure_account_access(&user, &account) {
         return e;
     }
+    if let Some(mode) = req.mode.as_deref() {
+        if !matches!(mode, "periodic" | "persistent" | "login_only") {
+            return err(StatusCode::BAD_REQUEST, "无效的运行模式");
+        }
+    }
     if let Some(machine) = &req.machine_id {
         if let Err(message) = check_switch(&state, &account, machine) {
             return err(StatusCode::CONFLICT, message);
         }
     }
+    let switching_to_login_only = req.mode.as_deref() == Some("login_only") && account.mode != "login_only";
     let updated = match state.db.update_cloud_account(
         &id,
         req.label.as_deref(),
@@ -709,7 +719,7 @@ async fn api_update_account(
         None,
         None,
         None,
-        (req.enabled == Some(false)).then_some(None),
+        (req.enabled == Some(false) || switching_to_login_only).then_some(None),
     ) {
         Ok(a) => a,
         Err(e) => return err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
@@ -719,7 +729,7 @@ async fn api_update_account(
         schedule.remove(&id);
         state.wake_scheduler.notify_one();
     }
-    if req.enabled == Some(false) {
+    if req.enabled == Some(false) || switching_to_login_only {
         if let Err(e) = stop_disabled_account(&state, &account).await {
             return err(StatusCode::BAD_GATEWAY, e);
         }
@@ -1154,6 +1164,91 @@ async fn api_operate(
     }
 }
 
+async fn api_refresh_session(State(state): State<AppState>, headers: HeaderMap, Path(id): Path<String>) -> Response {
+    let user = match current_user(&state, &headers).await {
+        Ok(u) => u,
+        Err(e) => return e,
+    };
+    let mut schedule = state.schedule.lock().await;
+    let account = match state.db.get_cloud_account(&id) {
+        Ok(Some(a)) => a,
+        Ok(None) => return err(StatusCode::NOT_FOUND, "账号不存在"),
+        Err(e) => return err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    };
+    if let Err(e) = ensure_account_access(&user, &account) {
+        return e;
+    }
+    let runtime = state.db.account_runtime_dir(&id);
+    match state.bridge.refresh_session(&runtime, &account).await {
+        Ok(res) => {
+            let now = Utc::now().to_rfc3339();
+            let _ = state.db.add_job_log(&account.tenant_id, &account.id, "refresh_session", res.ok, &res.message, res.data.clone());
+            if res.ok {
+                let next_status = if account.mode == "login_only" {
+                    Some(if res.data["control_ok"] == false { "control_error" } else { "login_online" })
+                } else if matches!(account.status.as_str(), "ticket_pending" | "auth_renewed") {
+                    Some("logged_in")
+                } else {
+                    None
+                };
+                match state.db.update_cloud_account(
+                    &account.id, None, None, None, None, None, None, None, None, None,
+                    next_status, Some(None), Some(Some(now.as_str())), Some(Some(now.as_str())), None,
+                ) {
+                    Ok(updated) => {
+                        if next_status.is_some() {
+                            wake_account(&state, &mut schedule, &updated.id);
+                        }
+                        ok_msg(json!({"account": updated, "result": res.data}), res.message).into_response()
+                    }
+                    Err(e) => err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+                }
+            } else if let Some(delay) = pending_exchange_delay(&res) {
+                if let Ok(updated) = state.db.update_cloud_account(
+                    &account.id, None, None, None, None, None, None, None, None, None,
+                    Some("ticket_pending"), Some(Some(res.message.as_str())), None, Some(Some(now.as_str())), None,
+                ) {
+                    schedule_exchange(&state, &mut schedule, &updated, delay);
+                    return (StatusCode::ACCEPTED, ok(updated)).into_response();
+                }
+                err(StatusCode::BAD_GATEWAY, res.message)
+            } else {
+                if res.data["action"] == "auth_required" {
+                    let _ = state.db.update_cloud_account(
+                        &account.id, None, None, None, None, None, None, None, None, None,
+                        Some("auth_required"), Some(Some(res.message.as_str())), None, Some(Some(now.as_str())), None,
+                    );
+                    schedule.remove(&account.id);
+                }
+                err(StatusCode::BAD_GATEWAY, res.message)
+            }
+        }
+        Err(e) => err(StatusCode::BAD_GATEWAY, e.to_string()),
+    }
+}
+
+async fn api_trust_devices(State(state): State<AppState>, headers: HeaderMap, Path(id): Path<String>) -> Response {
+    let user = match current_user(&state, &headers).await {
+        Ok(u) => u,
+        Err(e) => return e,
+    };
+    let _schedule = state.schedule.lock().await;
+    let account = match state.db.get_cloud_account(&id) {
+        Ok(Some(a)) => a,
+        Ok(None) => return err(StatusCode::NOT_FOUND, "账号不存在"),
+        Err(e) => return err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    };
+    if let Err(e) = ensure_account_access(&user, &account) {
+        return e;
+    }
+    let runtime = state.db.account_runtime_dir(&id);
+    match state.bridge.trust_devices(&runtime, &account).await {
+        Ok(res) if res.ok => ok(res.data).into_response(),
+        Ok(res) => err(StatusCode::BAD_GATEWAY, res.message),
+        Err(e) => err(StatusCode::BAD_GATEWAY, e.to_string()),
+    }
+}
+
 async fn api_connect_now(State(state): State<AppState>, headers: HeaderMap, Path(id): Path<String>) -> Response {
     let user = match current_user(&state, &headers).await {
         Ok(u) => u,
@@ -1316,6 +1411,7 @@ fn tick_status(res: &BridgeResult) -> &'static str {
         (false, "ticket_pending") if pending_exchange_delay(res).is_some() => "ticket_pending",
         (_, "ticket_pending" | "auth_required") => "auth_required",
         (true, _) if res.data["control_ok"] == false => "control_error",
+        (true, "login_heartbeat") => "login_online",
         (true, "heartbeat" | "connect_hold") => "online",
         (true, "connect") => "connected",
         (true, "connect_disconnect") => "periodic_ok",
@@ -1689,6 +1785,8 @@ async fn run_server() -> anyhow::Result<()> {
         .route("/accounts/:id/auto-power-on", post(api_auto_power_on))
         .route("/accounts/:id/operate", post(api_operate))
         .route("/accounts/:id/connect-now", post(api_connect_now))
+        .route("/accounts/:id/refresh-session", post(api_refresh_session))
+        .route("/accounts/:id/trust-devices", get(api_trust_devices))
         .route("/accounts/:id/enable", post(api_enable))
         .route("/logs", get(api_logs))
         .route("/tenants", get(api_list_tenants))

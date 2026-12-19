@@ -127,12 +127,22 @@ class SessionState:
     last_password_recovery_at: float = 0.0
     # What the issuer returned alongside the current access credential. Never a TTL.
     ticket_rotation: str = ""
+    # Official CEM login-session & device-trust state (additive, backwards-compatible).
+    session_interval_sec: int = 0
+    device_trusted: bool = False
+    last_login_heartbeat_at: float = 0.0
+    last_token_refresh_at: float = 0.0
+    double_stream_ok: bool = False
+    double_stream_last_ok_at: float = 0.0
+    double_stream_last_event: str = ""
 
     def clear_credentials(self) -> None:
         self.access_token = self.access_ticket = None
         self.token_received_at = self.ticket_received_at = 0
         self.ticket_rotation = ""
         self.last_login_response = None
+        self.double_stream_ok = False
+        self.double_stream_last_event = ""
 
     def to_json(self) -> dict[str, Any]:
         return asdict(self)

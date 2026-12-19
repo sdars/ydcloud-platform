@@ -131,6 +131,13 @@ export interface ProtocolState {
   ticket_rotation?: 'rotated' | 'unchanged' | 'not_returned'
   ticket_retry_at?: number
   has_ticket?: boolean
+  device_trusted?: boolean
+  session_interval_sec?: number
+  last_login_heartbeat_at?: number
+  last_token_refresh_at?: number
+  double_stream_ok?: boolean
+  double_stream_last_ok_at?: number
+  double_stream_last_event?: string
   mobile?: string | null
   server_login_uid?: string | null
   last_connect_id?: string | null

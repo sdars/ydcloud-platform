@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+- Fix inverted CEM `LoginStatusType` wire values (`"0"` = online/login, `"1"` = logout, `"3"` = silent),
+  inject full `device.common_params()` on all CEM requests, and call `/login/logout` + DoubleStream disconnect on explicit logout.
+- Bind permanent trusted devices via `/login/trustOrTemporaryDevice` (`isTemporary=0`) after SMS/trust
+  verification before `verifyAccessTicket`, and add `/user/getTrustDeviceList` inspection (`GET /api/accounts/:id/trust-devices`).
+- Add non-desktop `login_only` keepalive mode (`recordDeviceInfo` + `updateSessionStatus(loginStatus="0", connectList=[])`
+  + bounded DoubleStream TCP `0x12345678` check on port `8090` with `cmd=18`/`cmd=29` push handling)
+  and explicit credential refresh (`POST /api/accounts/:id/refresh-session`), without adding extra polling loops,
+  child processes, or bypassing backoff.
 - Distinguish access credential exchange from observed cloud login ticket rotation.
   Preserve the original receipt time for echoes, reject negative acknowledgements
   and keep exchange events separate from routine heartbeat summaries.

@@ -10,19 +10,20 @@ from typing import Any, Mapping
 
 import requests
 
-from .builders import (LOGIN_VERIFY_PATH, MACHINE_CONNECT_PATH, SEND_VERIFY_SMS_PATH, TRUST_DEVICE_PATH,
-                       UPDATE_SESSION_STATUS_PATH, VERIFY_SMS_PATH, VERIFY_TWO_FACTOR_SMS_PATH)
+from .builders import (LOGIN_STATUS_LOGOUT, LOGIN_VERIFY_PATH, MACHINE_CONNECT_PATH, SEND_VERIFY_SMS_PATH,
+                       TRUST_DEVICE_PATH, TRUST_OR_TEMPORARY_DEVICE_PATH, UPDATE_SESSION_STATUS_PATH,
+                       VERIFY_SMS_PATH, VERIFY_TWO_FACTOR_SMS_PATH)
 from .crypto import build_encrypted_post_body, build_signed_path, decode_encrypted_response
 from .env_config import CemEnvironment
 from .redaction import redact
-from .service import (CHECK_USER_PASSWORD_PATH, CHECK_VERIFICATION_CODE_PATH, RESOURCE_OPERATE_PATH,
+from .service import (CHECK_USER_PASSWORD_PATH, CHECK_VERIFICATION_CODE_PATH, LOGOUT_PATH, RESOURCE_OPERATE_PATH,
                       SET_SHUTDOWN_TIME_PATH, TRANSFER_RESOURCE_PATH, VERIFY_ACCESS_TICKET_PATH, acknowledged, auth_reason, is_ok,
                       response_error_code)
 
 
-_AUTH_PATHS = {LOGIN_VERIFY_PATH, SEND_VERIFY_SMS_PATH, TRUST_DEVICE_PATH, VERIFY_SMS_PATH,
-               VERIFY_TWO_FACTOR_SMS_PATH, VERIFY_ACCESS_TICKET_PATH, CHECK_USER_PASSWORD_PATH,
-               CHECK_VERIFICATION_CODE_PATH}
+_AUTH_PATHS = {LOGIN_VERIFY_PATH, SEND_VERIFY_SMS_PATH, TRUST_DEVICE_PATH, TRUST_OR_TEMPORARY_DEVICE_PATH,
+               VERIFY_SMS_PATH, VERIFY_TWO_FACTOR_SMS_PATH, VERIFY_ACCESS_TICKET_PATH, LOGOUT_PATH,
+               CHECK_USER_PASSWORD_PATH, CHECK_VERIFICATION_CODE_PATH}
 _NO_REPLAY = _AUTH_PATHS | {RESOURCE_OPERATE_PATH, SET_SHUTDOWN_TIME_PATH, TRANSFER_RESOURCE_PATH,
                             MACHINE_CONNECT_PATH}
 
@@ -144,7 +145,7 @@ class CemHttpTransport:
         ok = 200 <= rr.status_code < 300 and accepted and not reason
         # No new files for normal heartbeats. A disconnect/logout is a rare
         # state transition; keep only non-identifying evidence of its meaning.
-        if status_update and ok and not release and rr.request.get("loginStatus") != "0":
+        if status_update and ok and not release and rr.request.get("loginStatus") != LOGIN_STATUS_LOGOUT:
             return
         self.seq += 1
         record = {
@@ -162,7 +163,7 @@ class CemHttpTransport:
             if reason:
                 record["authReason"] = reason
             if status_update:
-                record["event"] = "logout" if rr.request.get("loginStatus") == "0" else (
+                record["event"] = "logout" if rr.request.get("loginStatus") == LOGIN_STATUS_LOGOUT else (
                     "disconnect" if release else "status")
         else:
             record["request"] = redact(dict(rr.request))

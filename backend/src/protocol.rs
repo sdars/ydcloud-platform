@@ -342,6 +342,14 @@ impl ProtocolBridge {
         self.account_request("keepalive-tick", runtime_dir, account, None).await
     }
 
+    pub async fn refresh_session(&self, runtime_dir: &Path, account: &CloudAccount) -> Result<BridgeResult> {
+        self.account_request("refresh-session", runtime_dir, account, None).await
+    }
+
+    pub async fn trust_devices(&self, runtime_dir: &Path, account: &CloudAccount) -> Result<BridgeResult> {
+        self.account_request("trust-devices", runtime_dir, account, None).await
+    }
+
     async fn account_request(&self, command: &str, runtime_dir: &Path, account: &CloudAccount, operate: Option<&str>) -> Result<BridgeResult> {
         let day = chrono::Local::now().format("%Y-%m-%d").to_string();
         let mut request = json!({

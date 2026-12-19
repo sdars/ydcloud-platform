@@ -12,6 +12,11 @@ for (const status of ['power_unconfirmed', 'ticket_pending', 'auth_expired', 'au
 }
 assert.equal(fmt.accountOnline({ status: 'online', enabled: false }), false)
 assert.equal(fmt.accountOnline({ status: 'online', enabled: true }), true)
+assert.equal(fmt.accountOnline({ status: 'login_online', enabled: true }), true)
+assert.equal(fmt.accountOnline({ status: 'login_online', enabled: false }), false)
+assert.equal(fmt.statusMeta('login_online').label, '登录态在线')
+assert.equal(fmt.modeLabel('login_only'), '登录态保活')
+assert.equal(fmt.actionLabel('refresh_session'), '刷新访问凭据')
 assert.equal(fmt.accountOnline({ status: 'ok', enabled: true }), false)
 assert.equal(fmt.desktopStage({ connected: false, auth_complete: true, main_linked: true }), '桌面会话已断开')
 assert.equal(fmt.desktopStage({ connected: true, auth_stage: 'main_link_failed', tls: true }), '桌面主通道未建立')

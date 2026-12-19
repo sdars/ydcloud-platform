@@ -300,7 +300,7 @@ class WorkerTests(unittest.TestCase):
         logs = self.root / "logs"
         tr = CemHttpTransport(bridge.load_env(self.secrets), log_dir=logs)
         self.addCleanup(tr.session.close)
-        for login in ("1", "0"):
+        for login in ("0", "1"):
             req = {"loginStatus": login, "connectList": [bridge.connect_item("private", False)]}
             tr._write_log(RealResponse(bridge.UPDATE_SESSION_STATUS_PATH, "", 200, req,
                                         {"code": 200, "message": "private"}, {}))
@@ -308,6 +308,9 @@ class WorkerTests(unittest.TestCase):
                                     {"errorCode": 401, "message": "ticket失效 private"}, {}))
         rows = [json.loads(p.read_text()) for p in logs.glob("*.json")]
         self.assertEqual({r.get("event") for r in rows}, {"disconnect", "logout", None})
+        by_event = {r.get("event"): r for r in rows}
+        self.assertIn("disconnect", by_event)
+        self.assertIn("logout", by_event)
         self.assertIn("ticket_invalid", {r.get("authReason") for r in rows})
         self.assertNotIn("private", str(rows))
 

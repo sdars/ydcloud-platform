@@ -640,7 +640,8 @@ impl Db {
         // Collapse only uninterrupted successes for one account in the same
         // five-minute window. A deferred credential exchange can finish on
         // a healthy heartbeat; preserve that transition as a separate event.
-        if ok && action == "keepalive" && detail["action"] == "heartbeat"
+        if ok && action == "keepalive"
+            && matches!(detail["action"].as_str(), Some("heartbeat" | "login_heartbeat"))
             && detail.get("ticket_result").is_none()
             && detail["control_ok"] == true && detail["warning"].as_str().unwrap_or("").is_empty()
         {
@@ -658,7 +659,7 @@ impl Db {
                     if (0..300).contains(&now.timestamp().saturating_sub(start))
                         && last["connect_id"] == detail["connect_id"]
                         && last.get("ticket_result").is_none()
-                        && last["control_ok"] == true && last["action"] == "heartbeat"
+                        && last["control_ok"] == true && last["action"] == detail["action"]
                     {
                         detail["heartbeat_started_at"] = start.into();
                         let count = last["heartbeat_count"].as_u64().unwrap_or(1).saturating_add(1);
@@ -747,19 +748,32 @@ impl Db {
         let accounts = {
             let conn = self.conn.lock().map_err(|_| anyhow!("db lock"))?;
             let mut stmt = conn.prepare_cached(
-                "SELECT id, status, interval_seconds, last_run_at FROM cloud_accounts WHERE enabled=1",
+                "SELECT id, status, mode, interval_seconds, last_run_at FROM cloud_accounts WHERE enabled=1",
             )?;
             let rows = stmt.query_map([], |row| Ok((
-                row.get::<_, String>(0)?, row.get::<_, String>(1)?,
-                row.get::<_, i64>(2)?, row.get::<_, Option<String>>(3)?,
+                row.get::<_, String>(0)?, row.get::<_, String>(1)?, row.get::<_, String>(2)?,
+                row.get::<_, i64>(3)?, row.get::<_, Option<String>>(4)?,
             )))?;
             rows.collect::<rusqlite::Result<Vec<_>>>()?
         };
         let now = Utc::now().timestamp();
-        Ok(!accounts.is_empty() && accounts.iter().all(|(id, status, interval, last_run)| {
+        Ok(!accounts.is_empty() && accounts.iter().all(|(id, status, mode, interval, last_run)| {
             let last = last_run.as_deref().and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok());
-            if !matches!(status.as_str(), "online" | "connected" | "heartbeat_ok") ||
-                !last.is_some_and(|t| (0..=interval.saturating_mul(2).max(60)).contains(&(now - t.timestamp()))) {
+            if !last.is_some_and(|t| (0..=interval.saturating_mul(2).max(60)).contains(&(now - t.timestamp()))) {
+                return false;
+            }
+            if mode == "login_only" {
+                if status != "login_online" {
+                    return false;
+                }
+                let state_file = self.account_runtime_dir(id).join("state").join(format!("{}.json", id));
+                let Some(state) = std::fs::read(state_file).ok().and_then(|v| serde_json::from_slice::<Value>(&v).ok()) else {
+                    return false;
+                };
+                return state["auth_required"] != true
+                    && state["access_token"].as_str().is_some_and(|t| !t.trim().is_empty());
+            }
+            if !matches!(status.as_str(), "online" | "connected" | "heartbeat_ok") {
                 return false;
             }
             let file = self.account_runtime_dir(id).join("desktop_holder/status.json");
@@ -782,7 +796,7 @@ impl Db {
         let enabled = accounts.iter().filter(|a| a.enabled).count();
         let online = accounts
             .iter()
-            .filter(|a| a.enabled && matches!(a.status.as_str(), "online" | "connected" | "heartbeat_ok"))
+            .filter(|a| a.enabled && matches!(a.status.as_str(), "online" | "connected" | "heartbeat_ok" | "login_online"))
             .count();
         let error = accounts.iter().filter(|a| a.needs_attention()).count();
         Ok(serde_json::json!({

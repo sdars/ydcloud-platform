@@ -40,7 +40,7 @@ watch(() => form.auth_type, (value) => { if (value !== 'password') form.auto_log
 function validate(): string {
   if (!form.label.trim()) return '请输入账号名称'
   if (!isEdit.value && !form.username.trim()) return '请输入云端登录账号'
-  if (!['periodic', 'persistent'].includes(form.mode)) return '请选择运行模式'
+  if (!['periodic', 'persistent', 'login_only'].includes(form.mode)) return '请选择运行模式'
   if (!Number.isFinite(Number(form.interval_seconds)) || Number(form.interval_seconds) < 5) return '保活间隔不能少于 5 秒'
   if (!isEdit.value && form.auth_type === 'password' && form.auto_login && !form.password) return '首次自动登录需要填写密码'
   return ''
@@ -147,6 +147,10 @@ async function submit() {
           <label class="mode-option" :class="{ 'mode-option--selected': form.mode === 'persistent' }">
             <input v-model="form.mode" type="radio" name="keepalive_mode" value="persistent">
             <span><strong>持续守护</strong><small>异常后快速重连，并保持活跃会话心跳。</small></span>
+          </label>
+          <label class="mode-option" :class="{ 'mode-option--selected': form.mode === 'login_only' }">
+            <input v-model="form.mode" type="radio" name="keepalive_mode" value="login_only">
+            <span><strong>登录态保活</strong><small>仅保持云账号登录态与双向流通道，不连接云桌面，无需绑定机器。</small></span>
           </label>
         </div>
       </div>

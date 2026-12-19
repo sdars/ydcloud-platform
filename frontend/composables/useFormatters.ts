@@ -53,6 +53,7 @@ const STATUS_META: Record<string, StatusMeta> = {
   logged_in: { label: '已登录', tone: 'success' },
   ready: { label: '已就绪', tone: 'info' },
   online: { label: '在线', tone: 'success' },
+  login_online: { label: '登录态在线', tone: 'success' },
   connected: { label: '已连接', tone: 'success' },
   heartbeat_ok: { label: '心跳正常', tone: 'success' },
   periodic_ok: { label: '周期连接正常', tone: 'success' },
@@ -96,6 +97,9 @@ const ACTION_LABELS: Record<string, string> = {
   disable: '停用账号',
   delete: '删除账号',
   keepalive: '会话保活',
+  login_heartbeat: '登录态保活',
+  refresh_session: '刷新访问凭据',
+  trust_devices: '查询可信设备',
   connect: '建立会话',
   heartbeat: '会话心跳',
   connect_hold: '建立并保持会话',
@@ -165,6 +169,8 @@ const DETAIL_LABELS: Record<string, string> = {
   connected_count: '在线数量', elapsed_ms: '耗时', duration_ms: '耗时',
   initializing: '正在初始化', queued: '排队中', retry: '重试',
   connect_state: '连接状态', session_state: '会话状态', protocol_ready: '协议就绪',
+  device_trusted: '设备已永久信任', trust_bind_ok: '可信设备登记', double_stream: '双向流通道',
+  double_stream_ok: '双向流通道', session_interval_sec: '云端建议间隔',
   user_confirmed: '用户确认', needs_user: '需要人工处理'
 }
 
@@ -206,6 +212,7 @@ export function useFormatters() {
   }
 
   function modeLabel(mode?: string | null): string {
+    if (mode === 'login_only') return '登录态保活'
     return mode === 'persistent' ? '持续守护' : mode === 'periodic' ? '周期保活' : '自定义策略'
   }
 
@@ -289,7 +296,7 @@ export function useFormatters() {
   }
 
   function accountOnline(account: CloudAccount): boolean {
-    return account.enabled && ['online', 'connected', 'heartbeat_ok'].includes(String(account.status))
+    return account.enabled && ['online', 'connected', 'heartbeat_ok', 'login_online'].includes(String(account.status))
   }
 
   function desktopStage(status?: ProtocolDesktopStatus | null): string {

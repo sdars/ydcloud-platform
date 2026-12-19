@@ -524,18 +524,25 @@ class AuthBoundaries(unittest.TestCase):
         self.assertEqual(self.paths, [service.GET_DEVICE_INFO_PATH, builders.UPDATE_SESSION_STATUS_PATH] * 2)
         payload = self.transport.post.call_args.args[1]
         self.assertFalse(payload["connectList"][0]["connectStatus"])
-        self.assertEqual(payload["loginStatus"], "1")
+        self.assertEqual(payload["loginStatus"], "0")
 
     def test_stopping_holder_preserves_login_only_explicit_logout_logs_out(self):
         self.transport.post.return_value = reply(OK)
         with patch.object(bridge, "stop_desktop_session", return_value={"ok": True}):
-            for cmd, login in ((bridge.cmd_stop_session, "1"), (bridge.cmd_logout, "0")):
-                self.state.last_connect_id = "bound-id"
-                self.assertTrue(self.run_cmd(cmd)["ok"])
-                self.assertEqual(self.transport.post.call_args.args[1]["loginStatus"], login)
+            self.state.last_connect_id = "bound-id"
+            self.assertTrue(self.run_cmd(bridge.cmd_stop_session)["ok"])
+            self.assertEqual(self.transport.post.call_args.args[1]["loginStatus"], builders.LOGIN_STATUS_ONLINE)
+
+            self.state.last_connect_id = "bound-id"
+            self.state.access_token = "active-token"
+            self.assertTrue(self.run_cmd(bridge.cmd_logout)["ok"])
+            status_calls = [c for c in self.transport.post.call_args_list if c.args[0] == builders.UPDATE_SESSION_STATUS_PATH]
+            self.assertEqual(status_calls[-1].args[1]["loginStatus"], builders.LOGIN_STATUS_LOGOUT)
+            self.assertIn(service.LOGOUT_PATH, self.paths)
         self.assertTrue(self.state.auth_required)
         self.assertFalse(self.run_cmd(bridge.cmd_recover_login)["ok"])
-        self.assertEqual(self.paths, [builders.UPDATE_SESSION_STATUS_PATH] * 2)
+        self.assertEqual(self.paths, [builders.UPDATE_SESSION_STATUS_PATH,
+                                      builders.UPDATE_SESSION_STATUS_PATH, service.LOGOUT_PATH])
 
     def test_explicit_trust_challenge_must_not_attempt_ticket_exchange(self):
         self.transport.post.return_value = reply({"errorCode": "30002009"})
@@ -754,8 +761,13 @@ class AuthBoundaries(unittest.TestCase):
     def test_success_requires_this_attempt_and_new_ticket_exchange(self):
         for cmd in (bridge.cmd_trust_device, bridge.cmd_sms_login, bridge.cmd_two_factor, bridge.cmd_password_login):
             self.state.access_token = "stale"
-            self.transport.post.side_effect = [reply({**OK, "body": {"accessTicket": "new-ticket"}}),
-                                               reply({**OK, "body": {"accessToken": "new-token"}})]
+            if cmd is bridge.cmd_trust_device:
+                self.transport.post.side_effect = [reply({**OK, "body": {"accessTicket": "new-ticket"}}),
+                                                   reply(OK),
+                                                   reply({**OK, "body": {"accessToken": "new-token"}})]
+            else:
+                self.transport.post.side_effect = [reply({**OK, "body": {"accessTicket": "new-ticket"}}),
+                                                   reply({**OK, "body": {"accessToken": "new-token"}})]
             result = self.run_cmd(cmd)
             self.assertTrue(result["ok"])
             self.assertTrue(result["data"]["has_token"])
@@ -784,8 +796,10 @@ class AuthBoundaries(unittest.TestCase):
                                           password_recovery_allowed=command == bridge.cmd_recover_login)
                 bridge.save_all(self.store, "fixture", self.account, self.device, self.state)
                 self.reload_login()
+                trust_step = [reply(OK)] if command is bridge.cmd_trust_device else []
+                trust_paths = [builders.TRUST_OR_TEMPORARY_DEVICE_PATH] if command is bridge.cmd_trust_device else []
                 self.transport.post.side_effect = [reply({**OK, "body": {"accessTicket": "private-ticket"}}),
-                    failure, reply({**OK, "body": {"accessToken": "private-token"}}), reply(OK)]
+                    *trust_step, failure, reply({**OK, "body": {"accessToken": "private-token"}}), reply(OK)]
                 with patch.object(bridge.time, "time", return_value=1000), patch.object(bridge.time, "sleep") as sleep:
                     result = self.run_cmd(command)
                 sleep.assert_not_called()
@@ -809,13 +823,13 @@ class AuthBoundaries(unittest.TestCase):
                     for duplicate in (bridge.cmd_send_sms, bridge.cmd_trust_device, bridge.cmd_password_login,
                                       bridge.cmd_sms_login, bridge.cmd_two_factor):
                         self.assertEqual(self.run_cmd(duplicate)["data"]["action"], "ticket_pending")
-                self.assertEqual(self.paths, [login_path, service.VERIFY_ACCESS_TICKET_PATH])
+                self.assertEqual(self.paths, [login_path, *trust_paths, service.VERIFY_ACCESS_TICKET_PATH])
                 self.reload_login()
                 with patch.object(bridge.time, "time", return_value=1000 + delay):
                     confirmed = self.run_cmd(desktop=LIVE)
                 self.assertTrue(confirmed["ok"])
                 self.assertEqual(confirmed["data"]["action"], "heartbeat")
-                self.assertEqual(self.paths, [login_path, service.VERIFY_ACCESS_TICKET_PATH,
+                self.assertEqual(self.paths, [login_path, *trust_paths, service.VERIFY_ACCESS_TICKET_PATH,
                                               service.VERIFY_ACCESS_TICKET_PATH, builders.UPDATE_SESSION_STATUS_PATH])
                 self.reload_login()
                 self.assertFalse(self.state.auth_refresh_pending or self.state.ticket_retry_at)
@@ -828,7 +842,8 @@ class AuthBoundaries(unittest.TestCase):
                                  ({**OK, "body": {"accessToken": " "}}, "missing_token")]:
             with self.subTest(reason=reason):
                 self.transport.reset_mock()
-                self.transport.post.side_effect = [reply({**OK, "body": {"accessTicket": "ticket"}}), reply(response)]
+                self.transport.post.side_effect = [reply({**OK, "body": {"accessTicket": "ticket"}}),
+                                                   reply(OK), reply(response)]
                 result = self.run_cmd(bridge.cmd_trust_device)
                 self.assertEqual(result["data"]["action"], "auth_required")
                 self.assertEqual(result["data"]["ticket_result"], reason)
@@ -838,11 +853,13 @@ class AuthBoundaries(unittest.TestCase):
                 self.assertFalse(self.state.auth_refresh_pending or self.state.ticket_retry_at)
                 self.assertFalse(self.run_cmd()["data"]["password_recovery"])
                 self.assertFalse(self.run_cmd(bridge.cmd_recover_login)["ok"])
-                self.assertEqual(self.paths, [builders.TRUST_DEVICE_PATH, service.VERIFY_ACCESS_TICKET_PATH])
+                self.assertEqual(self.paths, [builders.TRUST_DEVICE_PATH,
+                                              builders.TRUST_OR_TEMPORARY_DEVICE_PATH,
+                                              service.VERIFY_ACCESS_TICKET_PATH])
 
     def test_fresh_ticket_backoff_and_then_rejection_stop_without_replaying_verification(self):
         self.transport.post.side_effect = [reply({**OK, "body": {"accessTicket": "fresh"}}),
-            reply({"errorCode": 503}), ReadTimeout("private"), reply(DENIED)]
+            reply(OK), reply({"errorCode": 503}), ReadTimeout("private"), reply(DENIED)]
         with patch.object(bridge.time, "time", return_value=1000):
             self.assertEqual(self.run_cmd(bridge.cmd_trust_device)["data"]["retry_after"], 30)
         self.reload_login()
@@ -859,7 +876,8 @@ class AuthBoundaries(unittest.TestCase):
             self.assertEqual((data["action"], data["ticket_result"]), ("auth_required", "unauthorized"))
         self.assertFalse(data["password_recovery"])
         self.assertFalse(self.run_cmd(bridge.cmd_recover_login)["ok"])
-        self.assertEqual(self.paths, [builders.TRUST_DEVICE_PATH] + [service.VERIFY_ACCESS_TICKET_PATH] * 3)
+        self.assertEqual(self.paths, [builders.TRUST_DEVICE_PATH, builders.TRUST_OR_TEMPORARY_DEVICE_PATH]
+                         + [service.VERIFY_ACCESS_TICKET_PATH] * 3)
 
     def test_delayed_exchange_cannot_register_or_select_an_unbound_desktop(self):
         self.account.machine_id = None
@@ -878,11 +896,12 @@ class AuthBoundaries(unittest.TestCase):
 
     def test_failed_trust_and_failed_ticket_exchange_are_not_success(self):
         self.transport.post.side_effect = [reply({"errorCode": "400"}),
-            reply({**OK, "body": {"accessTicket": "new", "isCurrentDeviceTrustBeforeLogin": False}}), reply(DENIED)]
+            reply({**OK, "body": {"accessTicket": "new", "isCurrentDeviceTrustBeforeLogin": False}}),
+            reply(OK), reply(DENIED)]
         for _ in range(2):
             result = self.run_cmd(bridge.cmd_trust_device)
             self.assertFalse(result["ok"] or result["data"]["has_token"])
-        self.assertEqual(self.paths[-1], service.VERIFY_ACCESS_TICKET_PATH)
+        self.assertEqual(self.paths[-2:], [builders.TRUST_OR_TEMPORARY_DEVICE_PATH, service.VERIFY_ACCESS_TICKET_PATH])
         self.assertTrue(self.state.auth_required)
 
     def test_device_registration_heartbeat_and_machine_denials_stop_immediately(self):

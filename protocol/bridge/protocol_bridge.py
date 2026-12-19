@@ -20,6 +20,8 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
 from ydcloudpc.builders import (
+    LOGIN_STATUS_LOGOUT,
+    LOGIN_STATUS_ONLINE,
     UPDATE_SESSION_STATUS_PATH,
     connect_item,
     normalize_machine_operate,
@@ -36,6 +38,7 @@ from ydcloudpc.desktop_session import (
     start_desktop_session,
     stop_desktop_session,
 )
+from ydcloudpc.double_stream import DoubleStreamClient
 from ydcloudpc.env_config import CemEnvironment
 from ydcloudpc.json_safe import dumps as json_dumps
 from ydcloudpc.models import AccountConfig, DeviceProfile, SessionState
@@ -369,13 +372,21 @@ class HolderDisconnectedDuringReport(RuntimeError):
     """Keep the old ID so recovery can release it before registering again."""
 
 
-def _report_active_session(transport, state: SessionState, connect_id: str, *, holder_account: str | None = None):
+def _report_active_session(
+    transport,
+    state: SessionState,
+    connect_id: str,
+    *,
+    holder_account: str | None = None,
+    device: DeviceProfile | None = None,
+):
     """A failed status POST does not invalidate a confirmed connection."""
     payload = session_status_payload(
         connect_status_items=[connect_item(connect_id, True)],
-        login_status="1",
+        login_status=LOGIN_STATUS_ONLINE,
         login_uid=state.server_login_uid,
         state=state,
+        device=device,
     )
     try:
         response, status = _post_session_status_with_retry(transport, payload)
@@ -384,6 +395,7 @@ def _report_active_session(transport, state: SessionState, connect_id: str, *, h
             raise HolderDisconnectedDuringReport("状态上报期间桌面连接已断开")
         if is_ok(response):
             state.auth_refresh_pending = False
+            state.last_login_heartbeat_at = time.time()
         return response, status
     except (RequestException, TimeoutError, ConnectionError) as exc:
         # The holder can exit while a read is blocked. Let the existing
@@ -394,7 +406,13 @@ def _report_active_session(transport, state: SessionState, connect_id: str, *, h
         return {"message": f"CEM 状态上报暂不可用 ({type(exc).__name__})"}, 0
 
 
-def _release_control_session(transport, state: SessionState, connect_id: str | None):
+def _release_control_session(
+    transport,
+    state: SessionState,
+    connect_id: str | None,
+    *,
+    device: DeviceProfile | None = None,
+):
     """Tell CEM that the local desktop connection is no longer alive."""
     if not connect_id:
         return None, 0
@@ -403,12 +421,71 @@ def _release_control_session(transport, state: SessionState, connect_id: str | N
         session_status_payload(
             connect_status_items=[connect_item(connect_id, False)],
             # A lost desktop is not a logout. Match CloudPcRunner.disconnect_once.
-            login_status="1",
+            login_status=LOGIN_STATUS_ONLINE,
             login_uid=state.server_login_uid,
             state=state,
+            device=device,
         ),
     )
     return response, http_status
+
+
+def _double_stream_enabled(transport) -> bool:
+    flag = os.environ.get("YD_DOUBLE_STREAM_ENABLED", "1").strip().lower()
+    if flag in {"0", "false", "no", "off"}:
+        return False
+    env = getattr(transport, "env", None)
+    return isinstance(env, CemEnvironment) and bool(env.public_pem and env.private_pem)
+
+
+def _pulse_double_stream(
+    transport,
+    state: SessionState,
+    device: DeviceProfile,
+    *,
+    client: CloudPcProtocolClient | None = None,
+) -> dict[str, Any] | None:
+    """Run one bounded DoubleStream auth+heartbeat check without spawning extra processes."""
+    if not _double_stream_enabled(transport) or not state.access_ticket:
+        return None
+    timeout = float(_env_int("YD_DOUBLE_STREAM_TIMEOUT_SECS", 4, low=1, high=10))
+    res = DoubleStreamClient.from_env(transport.env, timeout=timeout).pulse(
+        state.access_ticket,
+        device.device_uid,
+    )
+    state.double_stream_ok = bool(res.ok)
+    state.double_stream_last_event = str(res.event or "")
+    if res.ok:
+        state.double_stream_last_ok_at = time.time()
+    if res.ticket_invalid:
+        raise AuthenticationRequired(
+            "云端双向流推送登录票据已失效，请重新登录",
+            allow_exchange=False,
+            reason="ticket_invalid",
+        )
+    if res.account_update and client is not None and state.ticket_retry_at <= time.time():
+        try:
+            client.verify_access_ticket()
+        except (ProtocolError, RequestException, TimeoutError, ConnectionError):
+            pass
+    return {
+        "ok": bool(res.ok),
+        "event": str(res.event or ""),
+        "port": int(res.port or 0),
+    }
+
+
+def _disconnect_double_stream(transport, state: SessionState, device: DeviceProfile) -> None:
+    if not _double_stream_enabled(transport) or not state.access_ticket:
+        return
+    timeout = float(_env_int("YD_DOUBLE_STREAM_TIMEOUT_SECS", 3, low=1, high=10))
+    try:
+        DoubleStreamClient.from_env(transport.env, timeout=timeout).disconnect(
+            state.access_ticket,
+            device.device_uid,
+        )
+    except Exception:
+        pass
 
 
 def _env_int(name: str, default: int, *, low: int, high: int) -> int:
@@ -570,17 +647,33 @@ def _complete_login(store, client, args, result, *, automated=False) -> None:
     ok = False
     accepted = result.ok and not (result.need_trust or result.need_sms)
     issued_ticket = bool(accepted and state.access_ticket and not state.access_token)
+    trust_bind_ok: bool | None = None
     if accepted:
-        try:
-            client.require_session()
-        except AuthenticationRequired as exc:
-            message = str(exc)
-            if exc.reason in {"trust", "sms"}:
-                message = "换票时云端要求重新验证，请手动登录"
-        except (ProtocolError, RequestException, TimeoutError, ConnectionError):
-            message = "登录凭据换取暂不可用，请稍后手动确认"
-        else:
-            ok = bool(state.access_token)
+        if result.needs_trust_selection and state.access_ticket:
+            try:
+                trust_resp = client.trust_or_temporary_device(is_temporary=0)
+                require_authorized(trust_resp)
+                trust_bind_ok = acknowledged(trust_resp)
+            except AuthenticationRequired as exc:
+                trust_bind_ok = False
+                message = str(exc)
+                accepted = False
+                state.clear_credentials()
+            except (ProtocolError, RequestException, TimeoutError, ConnectionError):
+                # Do not discard a newly issued accessTicket on a transient
+                # trust-selection error; still attempt verifyAccessTicket.
+                trust_bind_ok = False
+        if accepted:
+            try:
+                client.require_session()
+            except AuthenticationRequired as exc:
+                message = str(exc)
+                if exc.reason in {"trust", "sms"}:
+                    message = "换票时云端要求重新验证，请手动登录"
+            except (ProtocolError, RequestException, TimeoutError, ConnectionError):
+                message = "登录凭据换取暂不可用，请稍后手动确认"
+            else:
+                ok = bool(state.access_token)
     # The initial authentication and issuance of an access token are separate
     # operations. Preserve the existing deadline only for an accepted login
     # with an actual ticket and a temporary failure in the second operation.
@@ -607,6 +700,8 @@ def _complete_login(store, client, args, result, *, automated=False) -> None:
         message = "自动登录未完成，请在控制台检查账号并手动登录"
     out(ok, {"need_sms": result.need_sms, "need_trust": result.need_trust, **evidence,
              **({"action": "auth_required"} if issued_ticket and not ok else {}),
+             **({"trust_bind_ok": trust_bind_ok} if trust_bind_ok is not None else {}),
+             "device_trusted": bool(state.device_trusted),
              **_ticket_evidence(client),
              "has_token": ok, "has_ticket": bool(ok and state.access_ticket)},
         "登录成功" if ok else message or "未完成登录验证")
@@ -824,6 +919,13 @@ def cmd_status(args: argparse.Namespace) -> None:
             **_rotation_evidence(state),
             **({"ticket_retry_at": state.ticket_retry_at} if _waiting_for_exchange(state) else {}),
             "has_ticket": bool(state.access_ticket and not state.auth_required),
+            "device_trusted": bool(state.device_trusted),
+            "session_interval_sec": int(state.session_interval_sec or 0),
+            "last_login_heartbeat_at": float(state.last_login_heartbeat_at or 0.0),
+            "last_token_refresh_at": float(state.last_token_refresh_at or 0.0),
+            "double_stream_ok": bool(state.double_stream_ok),
+            "double_stream_last_ok_at": float(state.double_stream_last_ok_at or 0.0),
+            "double_stream_last_event": str(state.double_stream_last_event or ""),
             "mobile": state.mobile,
             "server_login_uid": state.server_login_uid,
             "last_connect_id": state.last_connect_id,
@@ -924,12 +1026,14 @@ def cmd_stop_session(args: argparse.Namespace) -> None:
     except Exception as exc:
         stop_result = {"ok": False, "message": f"{type(exc).__name__}: {exc}"}
     # Even if the mount is damaged we must still stop the local holder.
-    store, _, _, _, state, transport = build_client(args)
+    store, _, _, device, state, transport = build_client(args)
     release_ok = not state.last_connect_id
     release_http_status = 0
     if state.last_connect_id and state.access_token and not state.auth_required:
         try:
-            response, release_http_status = _release_control_session(transport, state, state.last_connect_id)
+            response, release_http_status = _release_control_session(
+                transport, state, state.last_connect_id, device=device,
+            )
             release_ok = is_ok(response)
         except (AuthenticationRequired, RequestException, TimeoutError, ConnectionError):
             # Keep the pending release until a valid login and the next tick.
@@ -966,6 +1070,10 @@ def cmd_keepalive_tick(args: argparse.Namespace) -> None:
     mode = (account.mode or "periodic").lower()
     desktop = {}
     device_info = None
+
+    if mode == "login_only":
+        _keepalive_login_only(store, client, account, device, state, transport, args)
+        return
 
     def pre_connect():
         nonlocal desktop
@@ -1069,12 +1177,23 @@ def cmd_keepalive_tick(args: argparse.Namespace) -> None:
         if client.state.last_connect_id:
             if live_before:
                 resp, control_http_status = _report_active_session(
-                    transport, client.state, client.state.last_connect_id, holder_account=args.account_id,
+                    transport,
+                    client.state,
+                    client.state.last_connect_id,
+                    holder_account=args.account_id,
+                    device=device,
                 )
                 control_ok = is_ok(resp) if isinstance(resp, dict) else False
                 warning = "" if control_ok else (
                     response_message(resp) if isinstance(resp, dict) else "CEM 状态上报暂不可用"
                 )
+                # Piggyback a bounded DoubleStream pulse on existing desktop heartbeats
+                # when due (no extra polling timer or child process).
+                ds_info = None
+                ds_cadence = max(60, int(client.state.session_interval_sec or 120))
+                if (control_ok and client.state.access_ticket
+                        and (now - float(client.state.double_stream_last_ok_at or 0.0) >= ds_cadence)):
+                    ds_info = _pulse_double_stream(transport, client.state, device, client=client)
                 # The live CAG holder is authoritative.  A CEM reporting
                 # outage must not tear down a healthy desktop.
                 _mark_desktop_success(client.state, account.machine_id, ds, control_ok)
@@ -1083,6 +1202,7 @@ def cmd_keepalive_tick(args: argparse.Namespace) -> None:
                     "mode": mode,
                     "action": "heartbeat",
                     **_ticket_evidence(client),
+                    **({"double_stream": ds_info} if ds_info else {}),
                     "connect_id": client.state.last_connect_id,
                     "desktop": ds,
                     "control_ok": control_ok,
@@ -1095,7 +1215,7 @@ def cmd_keepalive_tick(args: argparse.Namespace) -> None:
             # machineConnect entry, then continue in this same tick instead of
             # returning and allocating another 30-second retry cycle.
             release_resp, release_http_status = _release_control_session(
-                transport, client.state, client.state.last_connect_id
+                transport, client.state, client.state.last_connect_id, device=device,
             )
             if not is_ok(release_resp):
                 raise ProtocolError("旧连接释放未确认，保留登记并等待退避重试")
@@ -1113,7 +1233,11 @@ def cmd_keepalive_tick(args: argparse.Namespace) -> None:
 
         if result.connected and result.connect_id and desktop_ok:
             resp, control_http_status = _report_active_session(
-                transport, client.state, result.connect_id, holder_account=args.account_id,
+                transport,
+                client.state,
+                result.connect_id,
+                holder_account=args.account_id,
+                device=device,
             )
             control_ok = is_ok(resp)
             control_message = response_message(resp) if not control_ok else ""
@@ -1137,7 +1261,7 @@ def cmd_keepalive_tick(args: argparse.Namespace) -> None:
         # any connectId obtained above so the next attempt starts clean.
         if result.connected and result.connect_id:
             release_resp, release_http_status = _release_control_session(
-                transport, client.state, result.connect_id
+                transport, client.state, result.connect_id, device=device,
             )
             if not is_ok(release_resp):
                 raise ProtocolError("连接释放未确认，等待退避重试")
@@ -1229,6 +1353,204 @@ def cmd_keepalive_tick(args: argparse.Namespace) -> None:
         }, failure["reason"])
 
 
+def _keepalive_login_only(
+    store: ConfigStore,
+    client: CloudPcProtocolClient,
+    account: AccountConfig,
+    device: DeviceProfile,
+    state: SessionState,
+    transport,
+    args: argparse.Namespace,
+) -> None:
+    """Maintain CEM login session and DoubleStream ticket channel without connecting a cloud desktop."""
+    try:
+        if _already_waiting(client):
+            return
+        if state.auth_required or not (state.access_token or state.access_ticket):
+            save_progress(store, args.account_id, account, state)
+            out(False, {
+                "mode": "login_only",
+                "action": "auth_required",
+                "needs_login": not state.auth_required,
+                "password_recovery": state.password_recovery_allowed,
+                "control_ok": False,
+                "connect_id": None,
+            }, "请完成云账号登录")
+            return
+
+        _require_session(store, client, args)
+        if not state.server_login_uid:
+            client.record_device_info()
+
+        payload = session_status_payload(
+            connect_status_items=[],
+            login_status=LOGIN_STATUS_ONLINE,
+            login_uid=state.server_login_uid,
+            state=state,
+            device=device,
+        )
+        resp, http_status = _post_session_status_with_retry(transport, payload)
+        require_authorized(resp)
+        control_ok = is_ok(resp)
+        if control_ok:
+            state.auth_refresh_pending = False
+            state.last_login_heartbeat_at = time.time()
+
+        ds_info = _pulse_double_stream(transport, state, device, client=client) if control_ok else None
+        save_progress(store, args.account_id, account, state)
+        warning = "" if control_ok else str(redact(response_message(resp) or "CEM 登录态上报暂不可用"))[:300]
+        out(control_ok, {
+            "mode": "login_only",
+            "action": "login_heartbeat" if control_ok else "control_error",
+            "control_ok": control_ok,
+            "control_http_status": http_status,
+            "connect_id": None,
+            "device_trusted": bool(state.device_trusted),
+            "session_interval_sec": int(state.session_interval_sec or 0),
+            **({"double_stream": ds_info} if ds_info else {}),
+            **_ticket_evidence(client),
+            **_credential_ages(state),
+            **({"warning": warning} if warning else {}),
+        }, "" if control_ok else warning)
+    except AuthenticationRequired as exc:
+        _auth_failure(store, client, args, exc)
+    except (ProtocolError, RequestException, TimeoutError, ConnectionError) as exc:
+        save_progress(store, args.account_id, account, state)
+        if _deferred_exchange(client):
+            return
+        out(False, {
+            "mode": "login_only",
+            "action": "control_error",
+            "control_ok": False,
+            **_ticket_evidence(client),
+            "connect_id": None,
+        }, _safe_error(exc))
+
+
+def cmd_refresh_session(args: argparse.Namespace) -> None:
+    """Explicitly renew accessToken via verifyAccessTicket and confirm login session."""
+    store, client, account, device, state, transport = build_client(args)
+    apply_settings(account, args)
+    try:
+        if state.auth_required:
+            raise AuthenticationRequired()
+        if _already_waiting(client):
+            return
+        if not state.access_ticket:
+            raise AuthenticationRequired("没有可用的登录票据", allow_exchange=False, reason="missing_ticket")
+
+        resp = client.verify_access_ticket()
+        require_authorized(resp)
+        if client.ticket_result == "rejected":
+            raise AuthenticationRequired("换票被拒绝，请手动确认登录", allow_exchange=False, reason=client.ticket_result)
+        if not is_ok(resp):
+            raise ProtocolError("登录票据换取暂不可用")
+
+        state.auth_refresh_pending = True
+        if not state.server_login_uid:
+            client.record_device_info()
+
+        live_desktop = desktop_status_live(public_desktop_status(args.account_id))
+        connect_items = (
+            [connect_item(state.last_connect_id, True)]
+            if live_desktop and state.last_connect_id
+            else []
+        )
+        status_resp, http_status = _post_session_status_with_retry(
+            transport,
+            session_status_payload(
+                connect_status_items=connect_items,
+                login_status=LOGIN_STATUS_ONLINE,
+                login_uid=state.server_login_uid,
+                state=state,
+                device=device,
+            ),
+        )
+        require_authorized(status_resp)
+        control_ok = is_ok(status_resp)
+        if control_ok:
+            state.auth_refresh_pending = False
+            state.last_login_heartbeat_at = time.time()
+
+        ds_info = _pulse_double_stream(transport, state, device, client=client) if control_ok else None
+        save_progress(store, args.account_id, account, state)
+        out(True, {
+            "action": "session_refreshed",
+            "control_ok": control_ok,
+            "control_http_status": http_status,
+            "has_token": bool(state.access_token),
+            "has_ticket": bool(state.access_ticket),
+            "device_trusted": bool(state.device_trusted),
+            "session_interval_sec": int(state.session_interval_sec or 0),
+            **({"double_stream": ds_info} if ds_info else {}),
+            **_ticket_evidence(client),
+            **_credential_ages(state),
+        }, "访问凭据已刷新并确认登录态" if control_ok else "访问凭据已刷新，会话状态上报待确认")
+    except AuthenticationRequired as exc:
+        _auth_failure(store, client, args, exc)
+    except (ProtocolError, RequestException, TimeoutError, ConnectionError) as exc:
+        save_progress(store, args.account_id, account, state)
+        if _deferred_exchange(client):
+            return
+        out(False, {
+            "action": "control_error",
+            "control_ok": False,
+            **_ticket_evidence(client),
+            "connect_id": state.last_connect_id,
+        }, _safe_error(exc))
+
+
+def cmd_trust_devices(args: argparse.Namespace) -> None:
+    """Query CEM trusted device list and report whether current deviceUid is bound."""
+    store, client, account, device, state, _ = build_client(args)
+    try:
+        _require_session(store, client, args)
+        resp = client.get_trust_device_list()
+        require_authorized(resp)
+        if not is_ok(resp):
+            raise ProtocolError("查询可信设备列表失败")
+        body = response_body(resp)
+        raw_list = body if isinstance(body, list) else (
+            body.get("deviceList") or body.get("list") or body.get("trustDeviceList") or []
+            if isinstance(body, dict) else []
+        )
+        devices: list[dict[str, Any]] = []
+        current_uid = (device.device_uid or "").strip().lower()
+        current_trusted = False
+        for item in raw_list:
+            if not isinstance(item, dict):
+                continue
+            uid = str(item.get("deviceUid") or item.get("deviceId") or "").strip().lower()
+            is_current = bool(current_uid and uid == current_uid)
+            if is_current:
+                current_trusted = True
+            devices.append({
+                "device_name": str(redact(str(item.get("deviceName") or "")))[:80],
+                "client_type": str(item.get("clientType") or "")[:40],
+                "device_model": str(item.get("deviceModel") or "")[:60],
+                "operating_system": str(item.get("operatingSystem") or "")[:40],
+                "login_time": str(item.get("loginTime") or item.get("lastLoginTime") or item.get("createTime") or "")[:40],
+                "is_current_device": is_current,
+            })
+        if current_trusted:
+            state.device_trusted = True
+        state.auth_refresh_pending = False
+        save_progress(store, args.account_id, account, state)
+        out(True, {
+            "current_device_trusted": current_trusted,
+            "device_count": len(devices),
+            "devices": devices,
+            **_ticket_evidence(client),
+        }, "")
+    except AuthenticationRequired as exc:
+        _auth_failure(store, client, args, exc)
+    except (ProtocolError, RequestException, TimeoutError, ConnectionError) as exc:
+        save_progress(store, args.account_id, account, state)
+        if _deferred_exchange(client):
+            return
+        out(False, {"action": "control_error", "control_ok": False, **_ticket_evidence(client)}, _safe_error(exc))
+
+
 def cmd_update_account(args: argparse.Namespace) -> None:
     store = ConfigStore(args.runtime, create=False)
     account, _, _ = store.load_runtime(args.account_id)
@@ -1249,24 +1571,16 @@ def cmd_logout(args: argparse.Namespace) -> None:
         stop_desktop_session(args.account_id)
     except Exception:
         pass
-    store, client, account, _, state, _ = build_client(args)
+    store, client, account, device, state, transport = build_client(args)
+    _disconnect_double_stream(transport, state, device)
     try:
-        if client.state.last_connect_id:
-            from ydcloudpc.builders import connect_item, session_status_payload, UPDATE_SESSION_STATUS_PATH
-            client.transport.post(
-                UPDATE_SESSION_STATUS_PATH,
-                session_status_payload(
-                    connect_status_items=[connect_item(client.state.last_connect_id, False)],
-                    login_status="0",
-                    login_uid=client.state.server_login_uid,
-                    state=client.state,
-                ),
-            )
+        client.logout()
     except Exception:
         pass
     client.state.clear_credentials()
     client.state.ticket_retry_at = client.state.ticket_fail_streak = 0
     client.state.last_connect_id = None
+    client.state.client_connect_id = None
     client.state.server_login_uid = None
     client.state.code = client.state.refresh_code = None
     client.state.auth_required = True
@@ -1280,8 +1594,15 @@ def worker_request(line: str, secrets: str) -> None:
     # Only these fixed operations can use the shared interpreter. Each
     # request reloads its own account, transport and log destination.
     request = json.loads(line)
-    command = {"status": cmd_status, "keepalive-tick": cmd_keepalive_tick, "operate": cmd_operate,
-               "recover-login": cmd_recover_login, "update-account": cmd_update_account}[request["command"]]
+    command = {
+        "status": cmd_status,
+        "keepalive-tick": cmd_keepalive_tick,
+        "refresh-session": cmd_refresh_session,
+        "trust-devices": cmd_trust_devices,
+        "operate": cmd_operate,
+        "recover-login": cmd_recover_login,
+        "update-account": cmd_update_account,
+    }[request["command"]]
     if command is cmd_operate:
         binding = request.get("settings") or {}
         if not all(k in binding for k in ("machine_id", "machine_name", "instance_id", "resource_pool_uid")):
@@ -1398,6 +1719,12 @@ def main() -> int:
     p = sub.add_parser("keepalive-tick")
     p.add_argument("account_id")
 
+    p = sub.add_parser("refresh-session")
+    p.add_argument("account_id")
+
+    p = sub.add_parser("trust-devices")
+    p.add_argument("account_id")
+
     p = sub.add_parser("update-account")
     p.add_argument("account_id")
     p.add_argument("--mode", default="")
@@ -1430,6 +1757,8 @@ def main() -> int:
             "ensure-connected": cmd_ensure_connected,
             "stop-session": cmd_stop_session,
             "keepalive-tick": cmd_keepalive_tick,
+            "refresh-session": cmd_refresh_session,
+            "trust-devices": cmd_trust_devices,
             "update-account": cmd_update_account,
             "logout": cmd_logout,
         }[args.cmd](args)

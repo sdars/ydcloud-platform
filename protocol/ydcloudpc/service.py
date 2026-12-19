@@ -9,9 +9,18 @@ from .builders import (
     check_transfer_resource_payload,
     check_user_password_payload,
     check_verification_code_payload,
+    delete_trust_device_payload,
+    DELETE_TRUST_DEVICE_PATH,
+    get_trust_device_list_payload,
+    GET_TRUST_DEVICE_LIST_PATH,
+    LOGIN_STATUS_LOGOUT,
+    LOGIN_STATUS_ONLINE,
     LOGIN_VERIFY_PATH,
+    logout_payload,
     MACHINE_CONNECT_PATH,
+    merge_common_params,
     RECORD_DEVICE_INFO_PATH,
+    TRUST_OR_TEMPORARY_DEVICE_PATH,
     UPDATE_SESSION_STATUS_PATH,
     connect_item,
     machine_connect_payload,
@@ -28,6 +37,8 @@ from .builders import (
     set_shutdown_time_payload,
     transfer_pool_list_payload,
     transfer_resource_payload,
+    trust_or_temporary_device_payload,
+    verify_access_ticket_payload,
     verify_two_factor_sms_payload,
 )
 from .models import AccountConfig, DeviceProfile, SessionState
@@ -214,6 +225,7 @@ class LoginResult:
     raw: Any
     need_sms: bool = False
     need_trust: bool = False
+    needs_trust_selection: bool = False
     message: str = ""
     temporary: bool = False
 
@@ -227,7 +239,16 @@ class CloudPcProtocolClient:
         # Request-scoped: a fresh client is built for every bridge operation.
         self.ticket_result = ""
 
-    def _login_response(self, resp: Any, *, verification: bool = False) -> LoginResult:
+    def _cem_post(self, path: str, payload: Mapping[str, Any]):
+        return self.transport.post(path, merge_common_params(dict(payload), self.device))
+
+    def _login_response(
+        self,
+        resp: Any,
+        *,
+        verification: bool = False,
+        always_trust_selection: bool = False,
+    ) -> LoginResult:
         # Evaluate this attempt in isolation. A previous token cannot prove
         # that a new challenge or a failed verification succeeded.
         body = response_body(resp)
@@ -256,21 +277,37 @@ class CloudPcProtocolClient:
             self.state.code = self.state.refresh_code = None
             self._update_state_from_response(resp, login=True)
         success = accepted and bool(self.state.access_token or self.state.access_ticket)
-        return LoginResult(ok=success, state=self.state, raw=resp, need_sms=trust or sms,
-                           need_trust=trust, message=message)
+        prior_trusted = body.get("isCurrentDeviceTrustBeforeLogin")
+        if success and prior_trusted is True:
+            self.state.device_trusted = True
+        needs_trust_selection = bool(
+            success
+            and self.state.access_ticket
+            and not self.state.access_token
+            and (prior_trusted is False or (always_trust_selection and prior_trusted is not True))
+        )
+        return LoginResult(
+            ok=success,
+            state=self.state,
+            raw=resp,
+            need_sms=trust or sms,
+            need_trust=trust,
+            needs_trust_selection=needs_trust_selection,
+            message=message,
+        )
 
     def password_login(self, password: str) -> LoginResult:
         payload = password_login_payload(self.account.username, password, self.device)
-        resp = self.transport.post(LOGIN_VERIFY_PATH, payload).response
+        resp = self._cem_post(LOGIN_VERIFY_PATH, payload).response
         return self._login_response(resp)
 
     def send_sms(self, code_type: str = "login", mobile: str | None = None) -> Any:
         payload = send_verify_sms_payload(code_type, mobile or self.state.mobile or self.account.username, self.state)
-        return self.transport.post(SEND_VERIFY_SMS_PATH, payload).response
+        return self._cem_post(SEND_VERIFY_SMS_PATH, payload).response
 
     def sms_login(self, code: str, mobile: str | None = None) -> LoginResult:
         payload = sms_login_payload(mobile or self.account.username, code, self.device)
-        resp = self.transport.post(VERIFY_SMS_PATH, payload).response
+        resp = self._cem_post(VERIFY_SMS_PATH, payload).response
         return self._login_response(resp, verification=True)
 
     def verify_two_factor_sms(self, code: str, password: str, mobile: str | None = None) -> LoginResult:
@@ -283,7 +320,7 @@ class CloudPcProtocolClient:
             verification_code=code,
             device=self.device,
         )
-        resp = self.transport.post(VERIFY_TWO_FACTOR_SMS_PATH, payload).response
+        resp = self._cem_post(VERIFY_TWO_FACTOR_SMS_PATH, payload).response
         return self._login_response(resp, verification=True)
 
     def trust_device(self, verification_code: str, mobile: str | None = None) -> LoginResult:
@@ -299,8 +336,27 @@ class CloudPcProtocolClient:
             "loginUserName": self.account.username,
             "isNeedTemporaryDeviceSelection": True,
         }
-        resp = self.transport.post(TRUST_DEVICE_PATH, payload).response
-        return self._login_response(resp, verification=True)
+        resp = self._cem_post(TRUST_DEVICE_PATH, payload).response
+        return self._login_response(resp, verification=True, always_trust_selection=True)
+
+    def trust_or_temporary_device(self, *, is_temporary: int = 0) -> Any:
+        """Register current device as permanent trusted (0) or temporary (1) on CEM.
+
+        Both official Android V3.5.8.v2 and Desktop UOS V3.7.6 call this step
+        after trustDevice / verifySms returns an accessTicket with
+        isCurrentDeviceTrustBeforeLogin=false and before verifyAccessTicket.
+        """
+        if not self.state.access_ticket:
+            raise AuthenticationRequired("没有可用的登录票据", reason="missing_ticket")
+        payload = trust_or_temporary_device_payload(
+            self.state.access_ticket,
+            self.device,
+            is_temporary=is_temporary,
+        )
+        resp = self.transport.post(TRUST_OR_TEMPORARY_DEVICE_PATH, payload).response
+        if acknowledged(resp) and not auth_denied(resp) and int(is_temporary) == 0:
+            self.state.device_trusted = True
+        return resp
 
     def _accept_credentials(self, body: Mapping[str, Any], *, exchange: bool = False) -> None:
         """Apply one accepted issuance. An echo is not evidence of a new ticket."""
@@ -359,7 +415,10 @@ class CloudPcProtocolClient:
             raise ProtocolError("登录换票正在退避，等待后续调度")
         self.ticket_result = "unconfirmed"
         try:
-            reply = self.transport.post(VERIFY_ACCESS_TICKET_PATH, {"accessTicket": self.state.access_ticket})
+            reply = self.transport.post(
+                VERIFY_ACCESS_TICKET_PATH,
+                verify_access_ticket_payload(self.state.access_ticket, self.device),
+            )
         except (OSError, ValueError, ProtocolError) as exc:
             self._defer_ticket()
             raise ProtocolError("换票响应未确认，等待退避重试") from exc
@@ -377,6 +436,7 @@ class CloudPcProtocolClient:
                 self.ticket_result = "missing_token"
                 raise AuthenticationRequired("换票响应缺少有效访问凭据，请手动确认登录", reason=self.ticket_result)
             self._accept_credentials(body, exchange=True)
+            self.state.last_token_refresh_at = time.time()
             self._update_state_from_response(resp, login=True)
             # Backwards-compatible exchange result, not a ticket rotation claim.
             self.ticket_result = "renewed"
@@ -414,12 +474,20 @@ class CloudPcProtocolClient:
         login_uid = find_nested_value(resp, "loginUid")
         if login_uid not in (None, ""):
             self.state.server_login_uid = str(login_uid)
+        interval_time = find_nested_value(resp, "intervalTime")
+        if interval_time not in (None, ""):
+            try:
+                parsed = int(interval_time)
+                if parsed > 0:
+                    self.state.session_interval_sec = max(30, min(3600, parsed))
+            except (TypeError, ValueError):
+                pass
         return resp
 
     def update_session_status(
         self,
         *,
-        login_status: str = "1",
+        login_status: str = LOGIN_STATUS_ONLINE,
         connect_status_items: Iterable[dict[str, Any]] | None = None,
         login_uid: str | None = None,
     ) -> Any:
@@ -428,8 +496,69 @@ class CloudPcProtocolClient:
             login_status=login_status,
             login_uid=login_uid or self.state.server_login_uid or "",
             state=self.state,
+            device=self.device,
         )
-        return self.transport.post(UPDATE_SESSION_STATUS_PATH, payload).response
+        resp = self.transport.post(UPDATE_SESSION_STATUS_PATH, payload).response
+        if login_status == LOGIN_STATUS_ONLINE and is_ok(resp) and not auth_denied(resp):
+            self.state.last_login_heartbeat_at = time.time()
+        return resp
+
+    def keepalive_login_session(
+        self,
+        *,
+        ensure_record: bool = False,
+        connect_status_items: Iterable[dict[str, Any]] | None = None,
+    ) -> Any:
+        """Non-cloud-desktop CEM login keepalive: recordDeviceInfo + updateSessionStatus(loginStatus='0')."""
+        self.require_session()
+        if ensure_record or not self.state.server_login_uid:
+            self.record_device_info()
+        resp = self.update_session_status(
+            login_status=LOGIN_STATUS_ONLINE,
+            connect_status_items=connect_status_items or [],
+        )
+        require_authorized(resp)
+        if not is_ok(resp):
+            raise ProtocolError("云端未确认登录态保活上报")
+        self.state.auth_refresh_pending = False
+        return resp
+
+    def refresh_access_token(self) -> Any:
+        """Explicitly exchange accessTicket for a fresh accessToken via verifyAccessTicket."""
+        resp = self.verify_access_ticket()
+        require_authorized(resp)
+        if self.ticket_result == "rejected":
+            raise AuthenticationRequired("换票被拒绝，请手动确认登录", reason=self.ticket_result)
+        if not is_ok(resp):
+            raise ProtocolError("登录票据换取暂不可用")
+        return resp
+
+    def logout(self) -> Any:
+        """Report CEM logout status ('1') and invoke /login/logout."""
+        if self.state.last_connect_id or self.state.server_login_uid:
+            items = [connect_item(self.state.last_connect_id, False)] if self.state.last_connect_id else []
+            try:
+                self.update_session_status(
+                    login_status=LOGIN_STATUS_LOGOUT,
+                    connect_status_items=items,
+                )
+            except Exception:
+                pass
+        if not self.state.access_token:
+            return None
+        return self.transport.post(LOGOUT_PATH, logout_payload(self.state, self.device)).response
+
+    def get_trust_device_list(self) -> Any:
+        return self.transport.post(
+            GET_TRUST_DEVICE_LIST_PATH,
+            get_trust_device_list_payload(self.state, self.device),
+        ).response
+
+    def delete_trust_device(self, device_uid: str) -> Any:
+        return self.transport.post(
+            DELETE_TRUST_DEVICE_PATH,
+            delete_trust_device_payload(device_uid, self.state, self.device),
+        ).response
 
     def machine_connect(self, status: str = "success", *, error_code: str | None = None, error_msg: str | None = None) -> Any:
         payload = machine_connect_payload(
@@ -452,7 +581,7 @@ class CloudPcProtocolClient:
 
     def login_user_info(self) -> Any:
         payload = {"accessToken": self.state.access_token or "", "deviceUid": self.device.device_uid}
-        resp = self.transport.post(GET_LOGIN_USER_INFO_PATH, payload).response
+        resp = self._cem_post(GET_LOGIN_USER_INFO_PATH, payload).response
         if is_ok(resp):
             self._update_state_from_response(resp)
         return resp
@@ -463,11 +592,11 @@ class CloudPcProtocolClient:
             "instanceIdList": list(instance_ids) if instance_ids else None,
             "resourcePoolUidList": list(resource_pool_uids) if resource_pool_uids else None,
         }
-        return self.transport.post(GET_DESKTOP_STATUS_PATH, payload).response
+        return self._cem_post(GET_DESKTOP_STATUS_PATH, payload).response
 
     def get_device_info(self, all_company: bool = True, version: str = "1.0.0") -> Any:
         payload = {"accessToken": self.state.access_token or "", "allCompany": all_company, "version": version}
-        return self.transport.post(GET_DEVICE_INFO_PATH, payload).response
+        return self._cem_post(GET_DEVICE_INFO_PATH, payload).response
 
     def get_user_device_policy_v2(self, *, machine_ids: Iterable[str] | None = None, resource_pool_uids: Iterable[str] | None = None) -> Any:
         payload = {
@@ -475,11 +604,11 @@ class CloudPcProtocolClient:
             "machineIds": list(machine_ids) if machine_ids else None,
             "resourcePoolUidList": list(resource_pool_uids) if resource_pool_uids else None,
         }
-        return self.transport.post(GET_USER_DEVICE_POLICY_V2_PATH, payload).response
+        return self._cem_post(GET_USER_DEVICE_POLICY_V2_PATH, payload).response
 
     def occupied_resource_pool(self, resource_pool_uid: str) -> Any:
         payload = {"accessToken": self.state.access_token or "", "resourcePoolUid": resource_pool_uid}
-        return self.transport.post(OCCUPIED_RESOURCE_POOL_PATH, payload).response
+        return self._cem_post(OCCUPIED_RESOURCE_POOL_PATH, payload).response
 
     def resource_operate(self, operate: str, *, sdk_version: str = "3.5.4") -> Any:
         payload = resource_operate_payload(
@@ -491,12 +620,12 @@ class CloudPcProtocolClient:
             sdk_version=sdk_version,
             resource_pool_uid=self.account.resource_pool_uid,
         )
-        return self.transport.post(RESOURCE_OPERATE_PATH, payload).response
+        return self._cem_post(RESOURCE_OPERATE_PATH, payload).response
 
     def check_user_password(self, password: str) -> Any:
         """重装/敏感操作前的密码二次认证。"""
         payload = check_user_password_payload(password, self.state)
-        return self.transport.post(CHECK_USER_PASSWORD_PATH, payload).response
+        return self._cem_post(CHECK_USER_PASSWORD_PATH, payload).response
 
     def check_verification_code(self, code: str, code_type: str, mobile: str | None = None) -> Any:
         """重装/迁移等敏感操作前的短信二次认证。"""
@@ -506,23 +635,23 @@ class CloudPcProtocolClient:
             mobile=mobile or self.state.mobile or self.account.username,
             state=self.state,
         )
-        return self.transport.post(CHECK_VERIFICATION_CODE_PATH, payload).response
+        return self._cem_post(CHECK_VERIFICATION_CODE_PATH, payload).response
 
     def check_transfer_resource(self, instance_id: str | None = None) -> Any:
         payload = check_transfer_resource_payload(self._require_instance_id(instance_id), self.state)
-        return self.transport.post(CHECK_TRANSFER_RESOURCE_PATH, payload).response
+        return self._cem_post(CHECK_TRANSFER_RESOURCE_PATH, payload).response
 
     def get_transfer_pool_list(self, instance_id: str | None = None) -> Any:
         payload = transfer_pool_list_payload(self._require_instance_id(instance_id), self.state)
-        return self.transport.post(GET_TRANSFER_POOL_LIST_PATH, payload).response
+        return self._cem_post(GET_TRANSFER_POOL_LIST_PATH, payload).response
 
     def transfer_resource(self, region: str, instance_id: str | None = None) -> Any:
         payload = transfer_resource_payload(self._require_instance_id(instance_id), region, self.state, self.device)
-        return self.transport.post(TRANSFER_RESOURCE_PATH, payload).response
+        return self._cem_post(TRANSFER_RESOURCE_PATH, payload).response
 
     def set_shutdown_time(self, shutdown_time: int, instance_id: str | None = None) -> Any:
         payload = set_shutdown_time_payload(self._require_instance_id(instance_id), shutdown_time, self.state)
-        return self.transport.post(SET_SHUTDOWN_TIME_PATH, payload).response
+        return self._cem_post(SET_SHUTDOWN_TIME_PATH, payload).response
 
     def _require_instance_id(self, instance_id: str | None = None) -> str:
         resolved = instance_id or self.account.instance_id or self.account.machine_id
