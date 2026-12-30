@@ -562,6 +562,20 @@ class LoginKeepaliveAndTrustTests(unittest.TestCase):
         self.assertEqual(self.state.trust_device_count, 1)
         self.assertTrue(self.state.trust_current_device_seen)
 
+    def test_status_projects_legacy_credential_metadata_without_rewriting(self) -> None:
+        self.state.access_token = "token:987654321:abcdef0123456789"
+        self.state.access_ticket = "ticket:987654321:zyxwvu9876543210"
+        self.store.save_state("acct1", self.state)
+        before = (self.root / "state" / "acct1.json").read_text()
+        status = self.run_cmd(bridge.cmd_status)["data"]["state"]
+        self.assertEqual(status["token_scheme"], "token")
+        self.assertEqual(status["token_uid"], "987654321")
+        self.assertEqual(status["token_fingerprint"], service.credential_fingerprint(self.state.access_token))
+        self.assertEqual(status["ticket_fingerprint"], service.credential_fingerprint(self.state.access_ticket))
+        self.assertNotIn(self.state.access_token, str(status))
+        self.assertNotIn(self.state.access_ticket, str(status))
+        self.assertEqual((self.root / "state" / "acct1.json").read_text(), before)
+
     def test_status_projects_token_metadata_without_raw_credentials(self) -> None:
         header = {"alg": "none", "typ": "JWT"}
         payload = {"iss": "cem", "uid": "u-1", "iat": 1000, "exp": 2800, "mobile": "13800138000"}

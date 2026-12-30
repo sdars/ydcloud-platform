@@ -56,6 +56,7 @@ from ydcloudpc.recovery import (
 from ydcloudpc.scheduler import CloudPcRunner
 from ydcloudpc.service import (
     AuthenticationRequired, CloudPcProtocolClient, DesktopUnavailable, ProtocolError,
+    credential_components, credential_fingerprint, credential_shape,
     acknowledged, check_desktop_ready, confirmed_off, is_ok, power_response_ok, require_authorized,
     response_body, response_error_code, response_message, selected_machine,
 )
@@ -232,16 +233,31 @@ def _password_recovery_due(state: SessionState) -> bool:
 
 
 def _credential_metadata(state: SessionState) -> dict[str, Any]:
-    """Project non-secret credential shape; raw token/ticket never leave state."""
+    """Project non-secret credential shape; raw token/ticket never leave state.
+
+    Legacy state files predate the persisted metadata fields. Compute the same
+    non-secret projection on the fly for those sessions without writing to
+    disk (``status`` must stay a read).
+    """
     meta: dict[str, Any] = {}
-    for key in ("token_scheme", "token_uid", "token_fingerprint",
-                "ticket_fingerprint"):
-        value = getattr(state, key, "")
+    scheme = str(getattr(state, "token_scheme", "") or "")
+    uid = str(getattr(state, "token_uid", "") or "")
+    token_fp = str(getattr(state, "token_fingerprint", "") or "")
+    ticket_fp = str(getattr(state, "ticket_fingerprint", "") or "")
+    if state.access_token and not (scheme and token_fp):
+        scheme, uid, _ = credential_shape(state.access_token)
+        token_fp = token_fp or credential_fingerprint(state.access_token)
+    if state.access_ticket and not ticket_fp:
+        ticket_fp = credential_fingerprint(state.access_ticket)
+    for key, value in (("token_scheme", scheme), ("token_uid", uid),
+                       ("token_fingerprint", token_fp), ("ticket_fingerprint", ticket_fp)):
         if value:
-            meta[key] = str(value)
+            meta[key] = value
     if getattr(state, "token_issued_at", 0):
         meta["token_issued_at"] = float(state.token_issued_at)
     claims = getattr(state, "token_claims", {}) or {}
+    if not claims and state.access_token:
+        claims = credential_components(state.access_token)
     if isinstance(claims, dict) and claims:
         # JWT claims are provider metadata, not a credential. Keep a fixed
         # projection so a future provider field cannot leak through verbatim.
@@ -256,6 +272,8 @@ def _credential_metadata(state: SessionState) -> dict[str, Any]:
         if safe_claims:
             meta["token_claims"] = safe_claims
     ticket_claims = getattr(state, "ticket_claims", {}) or {}
+    if not ticket_claims and state.access_ticket:
+        ticket_claims = credential_components(state.access_ticket)
     if isinstance(ticket_claims, dict) and ticket_claims:
         allowed_ticket = ("iss", "sub", "aud", "exp", "iat", "nbf", "jti", "scope",
                           "client_id", "token_type", "uid", "userId", "tenantId",

@@ -518,6 +518,10 @@ watch(() => route.query.tab, (value) => {
   if (typeof value === 'string' && ['overview', 'session', 'diagnostics'].includes(value)) activeTab.value = value as TabKey
 })
 
+watch([() => protocolState.value?.has_token, activeTab], ([hasToken, tab]) => {
+  if (hasToken && tab === 'overview' && !trustDevices.value && !trustLoading.value) void loadTrustDevices()
+}, { immediate: true })
+
 usePoll(() => {
   if (actionBusy.value || confirmBusy.value || passwordOpen.value || verificationOpen.value) return
   return Promise.all([load(false), loadLogs()])
