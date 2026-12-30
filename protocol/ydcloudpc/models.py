@@ -99,6 +99,12 @@ class SessionState:
     client_connect_id: str | None = None
     last_connect_id: str | None = None
     last_login_response: dict[str, Any] | None = None
+    # Local receipt times, not server expiry times. Zero denotes a legacy/unknown age.
+    token_received_at: int = 0
+    ticket_received_at: int = 0
+    # A transient exchange failure must survive worker and container restarts.
+    ticket_retry_at: float = 0.0
+    ticket_fail_streak: int = 0
     # Durable desktop data-plane recovery state.  These fields deliberately
     # live beside the protocol session state so a process restart cannot reset
     # a failure streak and immediately hammer the CAG with another handshake.
@@ -109,6 +115,59 @@ class SessionState:
     desktop_last_error: str = ""
     desktop_last_restart_at: float = 0.0
     desktop_restart_count: int = 0
+    # One boot request per outage, including a lost reply or worker exit.
+    power_target: str | None = None
+    power_attempt_at: float = 0.0
+    power_result: str = ""
+    # A new access credential must be accepted before another automatic exchange.
+    auth_refresh_pending: bool = False
+    auth_required: bool = False
+    # Only a confirmed expiry can arm a single, normal password sign-in.
+    password_recovery_allowed: bool = False
+    last_password_recovery_at: float = 0.0
+    # What the issuer returned alongside the current access credential. Never a TTL.
+    ticket_rotation: str = ""
+    # Non-secret shape/metadata of the current credentials. Raw values never
+    # live here; only scheme, issuer uid, suffix and a short fingerprint.
+    token_scheme: str = ""
+    token_uid: str = ""
+    token_fingerprint: str = ""
+    ticket_fingerprint: str = ""
+    token_issued_at: float = 0.0
+    token_claims: dict[str, Any] = field(default_factory=dict)
+    ticket_claims: dict[str, Any] = field(default_factory=dict)
+    auth_meta: dict[str, Any] = field(default_factory=dict)
+    # Trusted-device observation (list/delete and 30002009 evidence).
+    trust_checked_at: float = 0.0
+    trust_device_count: int = 0
+    trust_current_device_seen: bool = False
+    trust_last_error: str = ""
+    # Ticket-invalid recovery is bounded: one attempt per incident window.
+    ticket_invalid_at: float = 0.0
+    ticket_recovery_at: float = 0.0
+    ticket_recovery_count: int = 0
+    # Official CEM login-session & device-trust state (additive, backwards-compatible).
+    session_interval_sec: int = 0
+    device_trusted: bool = False
+    last_login_heartbeat_at: float = 0.0
+    last_token_refresh_at: float = 0.0
+    double_stream_ok: bool = False
+    double_stream_last_ok_at: float = 0.0
+    double_stream_last_event: str = ""
+
+    def clear_credentials(self) -> None:
+        self.access_token = self.access_ticket = None
+        self.token_received_at = self.ticket_received_at = 0
+        self.ticket_rotation = ""
+        self.last_login_response = None
+        self.double_stream_ok = False
+        self.double_stream_last_event = ""
+        self.token_scheme = self.token_uid = ""
+        self.token_fingerprint = self.ticket_fingerprint = ""
+        self.token_issued_at = 0.0
+        self.token_claims = {}
+        self.ticket_claims = {}
+        self.auth_meta = {}
 
     def to_json(self) -> dict[str, Any]:
         return asdict(self)

@@ -1,4 +1,4 @@
-import type { CloudAccount, JobLog, ProtocolDesktopStatus } from '~/types/api'
+import type { CloudAccount, JobLog, ProtocolDesktopStatus, ProtocolState } from '~/types/api'
 
 const dateFormatter = new Intl.DateTimeFormat('zh-CN', {
   month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', second: '2-digit', hour12: false
@@ -53,12 +53,25 @@ const STATUS_META: Record<string, StatusMeta> = {
   logged_in: { label: '已登录', tone: 'success' },
   ready: { label: '已就绪', tone: 'info' },
   online: { label: '在线', tone: 'success' },
+  login_online: { label: '登录态在线', tone: 'success' },
   connected: { label: '已连接', tone: 'success' },
   heartbeat_ok: { label: '心跳正常', tone: 'success' },
   periodic_ok: { label: '周期连接正常', tone: 'success' },
   ok: { label: '运行正常', tone: 'success' },
   need_trust: { label: '待可信验证', tone: 'warning' },
-  trusted_no_token: { label: '设备已信任', tone: 'info' },
+  trusted_no_token: { label: '登录未完成', tone: 'warning' },
+  auth_required: { label: '需重新登录', tone: 'danger' },
+  auth_expired: { label: '登录已过期，待恢复', tone: 'warning' },
+  auth_renewed: { label: '凭据已更新，待确认', tone: 'info' },
+  ticket_pending: { label: '待换取访问凭据', tone: 'warning' },
+  power_unconfirmed: { label: '开机待确认', tone: 'warning' },
+  power_starting: { label: '开机中', tone: 'info' },
+  power_stopping: { label: '关机中', tone: 'warning' },
+  powered_off: { label: '已关机', tone: 'warning' },
+  machine_missing: { label: '未找到绑定桌面', tone: 'danger' },
+  settling: { label: '等待旧连接释放', tone: 'info' },
+  control_error: { label: '云端状态同步异常', tone: 'warning' },
+  gateway_unavailable: { label: '桌面网关不可用', tone: 'danger' },
   need_sms: { label: '待短信验证', tone: 'warning' },
   login_failed: { label: '登录失败', tone: 'danger' },
   error: { label: '运行异常', tone: 'danger' },
@@ -71,6 +84,7 @@ const ACTION_LABELS: Record<string, string> = {
   create: '创建云账号',
   init: '初始化运行环境',
   password_login: '密码登录',
+  recover_login: '守护恢复登录',
   sms_login: '短信登录',
   send_sms: '发送验证码',
   auto_send_trust_sms: '发送可信验证码',
@@ -78,14 +92,19 @@ const ACTION_LABELS: Record<string, string> = {
   two_factor: '双因子验证',
   discover: '发现云桌面',
   select_machine: '选择云桌面',
+  auto_power_on: '自动开机设置',
   operate: '执行设备操作',
   enable: '启用账号',
   disable: '停用账号',
   delete: '删除账号',
   keepalive: '会话保活',
+  login_heartbeat: '登录态保活',
+  refresh_session: '刷新访问凭据',
+  trust_devices: '查询可信设备',
   connect: '建立会话',
   heartbeat: '会话心跳',
   connect_hold: '建立并保持会话',
+  gateway_unavailable: '桌面网关不可用',
   error: '运行异常'
 }
 
@@ -94,9 +113,34 @@ const CHANNEL_LABELS: Record<number, string> = {
   6: '音频录制', 7: '隧道', 8: '智能卡', 9: 'USB', 10: '端口'
 }
 
+const AUTH_DIAGNOSTICS = new Map<string, string>([
+  ['runtime_incomplete', '本地账号数据不完整，已停止自动登录'],
+  ['token_invalid', '访问凭据失效'], ['ticket_invalid', '登录票据失效'], ['login_invalid', '登录状态失效'],
+  ['unauthorized', '云端拒绝（401，未说明原因）'], ['blocked', '访问被拒绝，需人工确认'],
+  ['trust', '需要可信设备验证'], ['sms', '需要短信验证'], ['login_required', '需要登录'],
+  ['missing_ticket', '无可用票据'], ['missing_token', '未签发有效访问凭据'],
+  ['unconfirmed', '请求结果未确认'], ['unconfirmed_rejected', '新凭据未通过首次确认'],
+  ['renewed', '已取得访问凭据'], ['rejected', '换票被拒绝'], ['skipped', '未尝试'],
+  ['rate_limited', '云端限流'], ['provider_error', '云端暂不可用'], ['backoff', '等待重试时间']
+])
+
+const TRUST_SOURCES = new Map<string, string>([
+  ['code_30002009', '云端明确要求验证（30002009）'], ['provider_flag', '云端要求验证'],
+  ['prior_status', '登录前的设备状态'], ['message', '云端消息提示']
+])
+
+function ticketRotationLabel(value: unknown): string {
+  if (value === 'rotated') return '收到新登录票据'
+  if (value === 'unchanged') return '返回原登录票据'
+  if (value === 'not_returned') return '仅返回访问凭据'
+  return ''
+}
+
 const DETAIL_LABELS: Record<string, string> = {
+  retry_after: '重试等待（秒）', control_ok: '状态上报已确认',
+  last_close_kind: '最近断开原因', last_close_at: '最近断开时间', last_close_heartbeats: '断开前心跳数',
   need_sms: '需要短信验证', need_trust: '需要可信设备验证', has_token: '访问凭据',
-  has_ticket: '访问票据', mobile: '绑定手机', verify: '票据换取', raw: '上游响应',
+  has_ticket: '登录票据', mobile: '绑定手机', verify: '票据换取', raw: '上游响应',
   connect_id: '连接标识', desktop: '桌面会话', desktop_start: '桌面启动',
   action: '执行动作', mode: '运行模式', preconnect: '预连接', selected: '已选云桌面',
   machines: '可选云桌面', machine_id: '云桌面标识', machine_name: '云桌面名称',
@@ -108,7 +152,7 @@ const DETAIL_LABELS: Record<string, string> = {
   status: '运行状态', reason: '原因', detail: '详细说明', phase: '阶段',
   has_token_text: '凭据状态', step2_code: '安全握手状态', tls: '加密通道',
   ice_sent: '网络协商', proxy_mode: '代理模式', main_linked: '主链路',
-  ticket_ok: '访问票据', main_init_seen: '主通道初始化', agent_logon_sent: '代理登录已发送',
+  ticket_ok: '桌面通道认证', main_init_seen: '主通道初始化', agent_logon_sent: '代理登录已发送',
   agent_logon_state: '代理登录状态', channels_list_seen: '通道清单',
   auth_complete: '认证完成', display_mode: '画面模式', display_video_bytes: '视频流量',
   display_video_packets: '视频包数', cursor: '光标通道', input_modifiers: '输入状态',
@@ -128,11 +172,13 @@ const DETAIL_LABELS: Record<string, string> = {
   connected_count: '在线数量', elapsed_ms: '耗时', duration_ms: '耗时',
   initializing: '正在初始化', queued: '排队中', retry: '重试',
   connect_state: '连接状态', session_state: '会话状态', protocol_ready: '协议就绪',
+  device_trusted: '设备已永久信任', trust_bind_ok: '可信设备登记', double_stream: '双向流通道',
+  double_stream_ok: '双向流通道', session_interval_sec: '云端建议间隔',
   user_confirmed: '用户确认', needs_user: '需要人工处理'
 }
 
 export function useFormatters() {
-  function formatDate(value?: string | null, withTime = true): string {
+  function formatDate(value?: string | number | null, withTime = true): string {
     if (!value) return '—'
     const parsed = new Date(value)
     if (Number.isNaN(parsed.getTime())) return '—'
@@ -169,6 +215,7 @@ export function useFormatters() {
   }
 
   function modeLabel(mode?: string | null): string {
+    if (mode === 'login_only') return '登录态保活'
     return mode === 'persistent' ? '持续守护' : mode === 'periodic' ? '周期保活' : '自定义策略'
   }
 
@@ -224,16 +271,47 @@ export function useFormatters() {
   }
 
   function accountAttention(account: CloudAccount): boolean {
-    return ['error', 'login_failed', 'need_trust', 'need_sms', 'trusted_no_token'].includes(String(account.status))
+    return loginPaused(account.status) || ['error', 'auth_expired', 'ticket_pending', 'control_error', 'powered_off',
+      'gateway_unavailable', 'power_stopping', 'power_unconfirmed', 'machine_missing'].includes(account.status)
+  }
+
+  function cloudLoginState(status: string, state?: ProtocolState | null): string {
+    if (loginPaused(status) || state?.auth_required) return '需要登录或验证'
+    if (status === 'ticket_pending' || state?.ticket_retry_at) return '等待换取访问凭据'
+    if (!state) return '暂时无法读取登录状态'
+    if (state.login_pending && state.has_token) return '已取得凭据，等待云端确认'
+    if (state.has_token) return status === 'control_error' ? '保留登录凭据，上报暂不可用' : '已取得登录凭据'
+    if (state.has_ticket) return '已取得登录票据'
+    return '尚未取得登录凭据'
+  }
+
+  function exchangeNotice(account: Pick<CloudAccount, 'enabled'>): string {
+    const next = account.enabled ? '守护会在等待期结束后重试。' : '守护已停用，请开启守护或稍后手动发现云桌面。'
+    return '云端已签发票据，登录尚未完成。无需重填密码或验证码。' + next
+  }
+
+  function refreshOutcome(status: string, result?: Record<string, unknown>) {
+    if (status === 'ticket_pending') return 'pending'
+    return result?.control_ok === true && result.has_token === true ? 'confirmed' : 'unconfirmed'
+  }
+
+  function loginPaused(status?: string): boolean {
+    return ['login_failed', 'need_trust', 'need_sms', 'trusted_no_token', 'auth_required'].includes(status || '')
+  }
+
+  function closeKind(kind?: string): string {
+    return kind === 'peer_closed' ? '对端关闭 TLS 连接' : '桌面连接中断'
   }
 
   function accountOnline(account: CloudAccount): boolean {
-    return ['online', 'connected', 'heartbeat_ok', 'ok', 'periodic_ok'].includes(String(account.status))
+    return account.enabled && ['online', 'connected', 'heartbeat_ok', 'login_online'].includes(String(account.status))
   }
 
   function desktopStage(status?: ProtocolDesktopStatus | null): string {
     if (!status) return '尚未建立运行数据'
-    if (status.connected || status.auth_complete) return '桌面会话在线'
+    if (status.auth_stage === 'main_link_failed') return '桌面主通道未建立'
+    if (status.connected === false) return '桌面会话已断开'
+    if (status.connected && (status.auth_complete || status.main_linked)) return '桌面会话在线'
     if (status.agent_logon_state === 1) return '桌面代理已登录'
     if (status.main_linked) return '主链路已建立'
     if (status.tls) return '安全通道已建立'
@@ -253,6 +331,9 @@ export function useFormatters() {
 
     function readable(value: unknown, key = ''): string {
       if (value === null || value === undefined || value === '') return '—'
+      if (key === 'last_close_kind') return closeKind(String(value))
+      if (key === 'action' && value === 'gateway_unavailable') return actionLabel(value)
+      if (key === 'last_close_at') return formatDate(Number(value) * 1000)
       if (typeof value === 'boolean') return value ? '是' : '否'
       if (typeof value === 'number') return new Intl.NumberFormat('zh-CN').format(value)
       if (typeof value === 'string') {
@@ -268,6 +349,35 @@ export function useFormatters() {
     function walk(value: unknown, prefix = '', depth = 0) {
       if (rows.length >= 28 || depth > 2 || !value || typeof value !== 'object') return
       for (const [key, item] of Object.entries(value as Record<string, unknown>)) {
+        // Never exempt arbitrary token/ticket strings from redaction.
+        if (!depth && key === 'failure_kind') {
+          if (item === 'gateway_config_invalid') rows.push({ label: '网关故障', value: '网关配置无效' })
+          if (item === 'gateway_not_listening') rows.push({ label: '网关故障', value: '本机端口未监听' })
+          if (item === 'gateway_request_failed') rows.push({ label: '网关故障', value: '桌面网关请求未完成' })
+          continue
+        }
+        if (!depth && key === 'trust_source') {
+          const text = typeof item === 'string' && TRUST_SOURCES.get(item)
+          if (text) rows.push({ label: '可信验证依据', value: text })
+          continue
+        }
+        if (!depth && key === 'ticket_rotation') {
+          const text = ticketRotationLabel(item)
+          if (text) rows.push({ label: '登录票据轮换', value: text })
+          continue
+        }
+        if (!depth && (key === 'auth_reason' || key === 'ticket_result')) {
+          const text = typeof item === 'string' && AUTH_DIAGNOSTICS.get(item)
+          if (text) rows.push({ label: key === 'auth_reason' ? '首次拒绝原因' : '换票结果', value: text })
+          continue
+        }
+        if (!depth && (key === 'token_age_sec' || key === 'ticket_age_sec')) {
+          if (typeof item === 'number' && Number.isSafeInteger(item) && item >= 0 && item < 315360000) {
+            rows.push({ label: key === 'token_age_sec' ? '距收到访问凭据' : '距收到登录票据',
+              value: `${Math.floor(item / 3600)} 小时 ${Math.floor(item % 3600 / 60)} 分钟` })
+          }
+          continue
+        }
         if (sensitive.test(key) || key === 'trace' || key === 'raw') continue
         const mapped = DETAIL_LABELS[key]
         if (!mapped) continue
@@ -293,6 +403,7 @@ export function useFormatters() {
   return {
     formatDate, relativeTime, statusMeta, actionLabel, channelLabel, modeLabel,
     authTypeLabel, maskPhone, maskIdentity, maskIdentifier, formatBytes, safeText, safeDisplay,
-    accountAttention, accountOnline, desktopStage, detailRows, logSummary
+    accountAttention, accountOnline, loginPaused, cloudLoginState, ticketRotationLabel, exchangeNotice, refreshOutcome,
+    closeKind, desktopStage, detailRows, logSummary
   }
 }

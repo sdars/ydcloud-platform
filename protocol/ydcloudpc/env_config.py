@@ -11,6 +11,11 @@ from typing import Any
 from .crypto import CemRsaKeyPair
 
 
+DEFAULT_DOUBLE_STREAM_HOST = "Cloud-computer-h3-admin01-dongguan.cmecloud.cn"
+DEFAULT_DOUBLE_STREAM_PORT = 8090
+LEGACY_DOUBLE_STREAM_PORT = 16180
+
+
 @dataclass
 class CemEnvironment:
     base_url: str = "https://ecloud.10086.cn"
@@ -19,8 +24,25 @@ class CemEnvironment:
     signature_extra: str = ""
     public_pem: str = ""
     private_pem: str = ""
-    double_stream_host: str = "Cloud-computer-h3-admin01-dongguan.cmecloud.cn"
-    double_stream_port: int = 16180
+    double_stream_host: str = DEFAULT_DOUBLE_STREAM_HOST
+    double_stream_port: int = DEFAULT_DOUBLE_STREAM_PORT
+
+    def resolved_double_stream_endpoint(self) -> tuple[str, int]:
+        """Return effective DoubleStream (host, port), upgrading legacy default port 16180 -> 8090."""
+        host = os.getenv("YD_DOUBLE_STREAM_HOST", "").strip() or self.double_stream_host or DEFAULT_DOUBLE_STREAM_HOST
+        port_env = os.getenv("YD_DOUBLE_STREAM_PORT", "").strip()
+        if port_env:
+            try:
+                port = int(port_env)
+            except ValueError:
+                port = DEFAULT_DOUBLE_STREAM_PORT
+        else:
+            port = int(self.double_stream_port or 0)
+            if host == DEFAULT_DOUBLE_STREAM_HOST and port in (0, LEGACY_DOUBLE_STREAM_PORT):
+                port = DEFAULT_DOUBLE_STREAM_PORT
+            elif port <= 0:
+                port = DEFAULT_DOUBLE_STREAM_PORT
+        return host, port
 
     def key_pair(self) -> CemRsaKeyPair:
         if not self.public_pem:
@@ -130,8 +152,8 @@ def load_env(runtime_root: str | Path = "protocol_client/runtime", *, project_ro
         signature_extra=os.getenv("YDCLOUDPC_SIGNATURE_EXTRA", ""),
         public_pem=os.getenv("YDCLOUDPC_PUBLIC_PEM", ""),
         private_pem=os.getenv("YDCLOUDPC_PRIVATE_PEM", ""),
-        double_stream_host=os.getenv("YDCLOUDPC_DOUBLE_STREAM_HOST", "Cloud-computer-h3-admin01-dongguan.cmecloud.cn"),
-        double_stream_port=int(os.getenv("YDCLOUDPC_DOUBLE_STREAM_PORT", "16180")),
+        double_stream_host=os.getenv("YDCLOUDPC_DOUBLE_STREAM_HOST", DEFAULT_DOUBLE_STREAM_HOST),
+        double_stream_port=int(os.getenv("YDCLOUDPC_DOUBLE_STREAM_PORT", str(DEFAULT_DOUBLE_STREAM_PORT))),
     )
     if env.access_key and env.signature_secret and env.public_pem:
         return env

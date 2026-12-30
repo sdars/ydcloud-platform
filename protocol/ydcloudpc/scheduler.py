@@ -7,6 +7,7 @@ from dataclasses import dataclass
 from typing import Any, Callable, Protocol
 
 from .builders import (
+    LOGIN_STATUS_ONLINE,
     MACHINE_CONNECT_PATH,
     RECORD_DEVICE_INFO_PATH,
     UPDATE_SESSION_STATUS_PATH,
@@ -17,6 +18,7 @@ from .builders import (
 )
 from .models import AccountConfig, DeviceProfile, SessionState
 from .redaction import redact
+from .service import AuthenticationRequired, ProtocolError, acknowledged, require_authorized
 
 
 class Transport(Protocol):
@@ -34,6 +36,12 @@ class RunnerProtocolError(RuntimeError):
     def __init__(self, message: str, response: Any | None = None):
         super().__init__(message)
         self.response = response
+
+
+def _check_report(response: Any) -> None:
+    require_authorized(response)
+    if not acknowledged(response):
+        raise ProtocolError("云端未确认会话上报")
 
 
 class CloudPcRunner:
@@ -60,19 +68,38 @@ class CloudPcRunner:
         self.state.client_connect_id = str(uuid.uuid4())
         if self.device is not None:
             record_resp = self.transport.post(RECORD_DEVICE_INFO_PATH, record_device_info_payload(self.state, self.device)).response
+            require_authorized(record_resp)
+            if not acknowledged(record_resp):
+                raise RunnerProtocolError("设备信息登记失败")
             login_uid = _find_nested_value(record_resp, "loginUid")
             if login_uid not in (None, ""):
                 self.state.server_login_uid = str(login_uid)
-            self.transport.post(
+            interval_time = _find_nested_value(record_resp, "intervalTime")
+            if interval_time not in (None, ""):
+                try:
+                    parsed = int(interval_time)
+                    if parsed > 0:
+                        self.state.session_interval_sec = max(30, min(3600, parsed))
+                except (TypeError, ValueError):
+                    pass
+            reported = self.transport.post(
                 UPDATE_SESSION_STATUS_PATH,
                 session_status_payload(
                     connect_status_items=[],
-                    login_status="1",
+                    login_status=LOGIN_STATUS_ONLINE,
                     login_uid=self.state.server_login_uid,
                     state=self.state,
+                    device=self.device,
                 ),
             )
+            _check_report(reported.response)
+            self.state.last_login_heartbeat_at = time.time()
         self.last_preconnect = self.pre_connect() if self.pre_connect else None
+        if isinstance(self.last_preconnect, dict):
+            result = self.last_preconnect.get("desktopSession") or {}
+            if self.last_preconnect.get("error") or result.get("ok") is False:
+                reason = result.get("reason") or self.last_preconnect.get("error") or "desktop session not ready"
+                raise RunnerProtocolError(str(redact(reason))[:300])
         req = machine_connect_payload(
             machine_id=self.account.machine_id or "",
             machine_name=self.account.machine_name or "",
@@ -81,6 +108,9 @@ class CloudPcRunner:
             device=self.device,
         )
         resp = self.transport.post(MACHINE_CONNECT_PATH, req).response
+        require_authorized(resp)
+        if not acknowledged(resp):
+            raise RunnerProtocolError(_response_message(resp) or "machineConnect 失败")
         body = _response_body(resp)
         connect_id = (((body or {}).get("data") or {}).get("connectId") if isinstance(body, dict) else None)
         if not connect_id and isinstance(body, dict):
@@ -96,17 +126,73 @@ class CloudPcRunner:
             return
         req = session_status_payload(
             connect_status_items=[connect_item(self.state.last_connect_id, False)],
-            login_status="1",
+            login_status=LOGIN_STATUS_ONLINE,
             login_uid=self.state.server_login_uid,
             state=self.state,
+            device=self.device,
         )
-        self.transport.post(UPDATE_SESSION_STATUS_PATH, req)
+        _check_report(self.transport.post(UPDATE_SESSION_STATUS_PATH, req).response)
         self.state.last_connect_id = None
+        self.state.client_connect_id = None
+
+    def login_heartbeat_once(self) -> Any:
+        """Non-desktop login session keepalive: recordDeviceInfo (once) + updateSessionStatus(loginStatus='0', connectList=[])."""
+        if self.device is not None and not self.state.server_login_uid:
+            record_resp = self.transport.post(
+                RECORD_DEVICE_INFO_PATH,
+                record_device_info_payload(self.state, self.device),
+            ).response
+            require_authorized(record_resp)
+            if not acknowledged(record_resp):
+                raise RunnerProtocolError("设备信息登记失败")
+            login_uid = _find_nested_value(record_resp, "loginUid")
+            if login_uid not in (None, ""):
+                self.state.server_login_uid = str(login_uid)
+            interval_time = _find_nested_value(record_resp, "intervalTime")
+            if interval_time not in (None, ""):
+                try:
+                    parsed = int(interval_time)
+                    if parsed > 0:
+                        self.state.session_interval_sec = max(30, min(3600, parsed))
+                except (TypeError, ValueError):
+                    pass
+        req = session_status_payload(
+            connect_status_items=[],
+            login_status=LOGIN_STATUS_ONLINE,
+            login_uid=self.state.server_login_uid,
+            state=self.state,
+            device=self.device,
+        )
+        resp = self.transport.post(UPDATE_SESSION_STATUS_PATH, req).response
+        _check_report(resp)
+        self.state.last_login_heartbeat_at = time.time()
+        return resp
+
+    def login_only(self, loops: int = 1) -> None:
+        i = 0
+        failures = 0
+        while loops == 0 or i < loops:
+            try:
+                self.login_heartbeat_once()
+            except AuthenticationRequired:
+                raise
+            except Exception:
+                failures = min(8, failures + 1)
+            else:
+                failures = 0
+            finally:
+                i += 1
+            if loops == 0 or i < loops:
+                backoff = min(600, 5 << (failures - 1)) if failures else 0
+                cadence = max(5, self.account.interval_seconds, self.state.session_interval_sec or 0)
+                time.sleep(max(cadence, backoff))
 
     def periodic(self, loops: int = 1) -> None:
         i = 0
         while loops == 0 or i < loops:
             try:
+                if self.state.last_connect_id:
+                    self.disconnect_once()  # a previous release was not acknowledged
                 self.connect_once()
                 self.disconnect_once()
             finally:
@@ -123,25 +209,32 @@ class CloudPcRunner:
                     # 已有活动连接时不重新 machineConnect，只按配置间隔上报保活。
                     req = session_status_payload(
                         connect_status_items=[connect_item(self.state.last_connect_id, True)],
-                        login_status="1",
+                        login_status=LOGIN_STATUS_ONLINE,
                         login_uid=self.state.server_login_uid,
                         state=self.state,
+                        device=self.device,
                     )
-                    self.transport.post(UPDATE_SESSION_STATUS_PATH, req)
+                    _check_report(self.transport.post(UPDATE_SESSION_STATUS_PATH, req).response)
+                    self.state.last_login_heartbeat_at = time.time()
                 else:
                     result = self.connect_once()
                     if result.connected:
                         req = session_status_payload(
                             connect_status_items=[connect_item(result.connect_id or "", True)],
-                            login_status="1",
+                            login_status=LOGIN_STATUS_ONLINE,
                             login_uid=self.state.server_login_uid,
                             state=self.state,
+                            device=self.device,
                         )
-                        self.transport.post(UPDATE_SESSION_STATUS_PATH, req)
+                        _check_report(self.transport.post(UPDATE_SESSION_STATUS_PATH, req).response)
+                        self.state.last_login_heartbeat_at = time.time()
+            except AuthenticationRequired:
+                # End the CLI loop until the user completes a fresh login.
+                raise
             except Exception as exc:
                 # Network errors on an established status report do not
                 # invalidate the registration. Keep pacing both failure paths.
-                if not (self.state.last_connect_id and isinstance(exc, OSError)):
+                if not (self.state.last_connect_id and isinstance(exc, (OSError, ProtocolError))):
                     self.state.last_connect_id = None
                     self.state.client_connect_id = None
                 failures = min(8, failures + 1)

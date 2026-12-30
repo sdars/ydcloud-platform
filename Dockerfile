@@ -56,13 +56,14 @@ RUN apt-get update \
 
 WORKDIR /app
 COPY protocol /app/protocol
+COPY scripts/protocol-healthcheck.py /app/scripts/protocol-healthcheck.py
 COPY --from=backend /usr/local/bin/ydcloud-platform /usr/local/bin/ydcloud-platform
 COPY --from=frontend /src/frontend/.output/public /app/public
 
 # Protocol payloads contain bytes and opaque diagnostic objects.  Keep the
 # JSON boundaries and holder PID identity checks covered at image-build time
 # so a future field addition cannot silently crash the long-lived holder.
-RUN cd /app/protocol && python -m unittest discover -s tests -p 'test_*.py'
+RUN cd /app/protocol && python -B -m unittest discover -s tests -p 'test_*.py'
 
 RUN mkdir -p /data/secrets
 ENV PYTHONDONTWRITEBYTECODE=1

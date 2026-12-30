@@ -15,7 +15,8 @@ echo "[3/5] backend build"
 (cd backend && cargo test --release --locked && cargo build --release --locked)
 
 echo "[4/5] compose validation"
-docker compose config >/dev/null
+docker compose config --quiet
+python3 -B scripts/test-compose-gateway.py
 
 echo "[5/5] credential scan"
 python3 scripts/check_repo_secrets.py

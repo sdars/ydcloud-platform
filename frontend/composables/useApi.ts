@@ -1,5 +1,6 @@
 import type { ApiEnvelope } from '~/types/api'
 import { humanizeBackendText } from './useFormatters'
+import { sessionGeneration, sessionRejected, takeActivityHint } from '../lib/consoleSession'
 
 export class ApiRequestError extends Error {
   status: number
@@ -25,6 +26,7 @@ export function useApi() {
       query?: Record<string, unknown>
     } = {}
   ): Promise<T> {
+    const initialGeneration = sessionGeneration()
     const params = new URLSearchParams()
     for (const [key, value] of Object.entries(options.query || {})) {
       if (value !== undefined && value !== null && value !== '') params.set(key, String(value))
@@ -32,6 +34,11 @@ export function useApi() {
     const suffix = params.size ? `?${params.toString()}` : ''
     async function send(): Promise<T> {
       const headers: Record<string, string> = { Accept: 'application/json' }
+      if (import.meta.client && (options.method || 'GET') === 'GET' &&
+          new URL(base + path, window.location.href).origin === window.location.origin &&
+          takeActivityHint(Date.now(), document.visibilityState === 'visible')) {
+        headers['X-YD-Activity'] = 'foreground'
+      }
       try {
         const response = await $fetch<ApiEnvelope<T>>(`${base}${path}${suffix}`, {
           method: options.method || 'GET',
@@ -54,7 +61,8 @@ export function useApi() {
       return await send()
     } catch (caught: unknown) {
       const error = caught as ApiRequestError
-      if (error.status === 401 && import.meta.client) {
+      if (import.meta.client && initialGeneration === sessionGeneration() &&
+          !path.startsWith('/api/auth/') && sessionRejected(error.status, error.data)) {
         window.dispatchEvent(new CustomEvent('yd:unauthorized'))
       }
       throw error

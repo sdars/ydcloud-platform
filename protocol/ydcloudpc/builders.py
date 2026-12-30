@@ -12,11 +12,35 @@ VERIFY_SMS_PATH = "/api/cem/gateway/outer/cem-webapi/login/verifySms"
 SEND_VERIFY_SMS_PATH = "/api/cem/gateway/outer/cem-webapi/login/sendVerifySms"
 VERIFY_TWO_FACTOR_SMS_PATH = "/api/cem/gateway/outer/cem-webapi/login/verifyTwoFactorAuthSms"
 TRUST_DEVICE_PATH = "/api/cem/gateway/outer/cem-webapi/login/trustDevice"
+TRUST_OR_TEMPORARY_DEVICE_PATH = "/api/cem/gateway/outer/cem-webapi/login/trustOrTemporaryDevice"
+GET_TRUST_DEVICE_LIST_PATH = "/api/cem/gateway/outer/cem-webapi/user/getTrustDeviceList"
+DELETE_TRUST_DEVICE_PATH = "/api/cem/gateway/outer/cem-webapi/user/deleteTrustDevice"
 RECORD_DEVICE_INFO_PATH = "/api/cem/gateway/outer/cem-webapi/login/recordDeviceInfo"
 MACHINE_CONNECT_PATH = "/api/cem/gateway/outer/cem-webapi/session/machineConnect"
 UPDATE_SESSION_STATUS_PATH = "/api/cem/gateway/outer/cem-webapi/session/updateSessionStatus"
 BATCH_PUSH_LOGIN_QKK_PATH = "/api/cem/gateway/outer/cem-webapi/login/batchPushLoginQkk"
 PUSH_CONNECT_EVENT_DATA_PATH = "/api/cem/gateway/outer/cem-webapi/machine/pushConnectEventData"
+
+# Official CEM LoginStatusType wire values (verified in both Android V3.5.8.v2
+# LoginStatusType.toString() and Linux Desktop UOS V3.7.6 loginUploadStatus):
+#   "0" = logged in / online
+#   "1" = logged out
+#   "3" = silent / background
+LOGIN_STATUS_ONLINE = "0"
+LOGIN_STATUS_LOGOUT = "1"
+LOGIN_STATUS_SILENT = "3"
+
+
+def merge_common_params(payload: dict[str, Any], device: DeviceProfile | None) -> dict[str, Any]:
+    """Mirror CemHttpClient.cemPost / EcloudHttpUtil.post by merging device context.
+
+    Explicit fields in ``payload`` take precedence over ``device.common_params()``.
+    """
+    if device is None:
+        return dict(payload)
+    merged = device.common_params()
+    merged.update(payload)
+    return merged
 
 
 MACHINE_OPERATE_ALIASES = {
@@ -281,19 +305,71 @@ def set_shutdown_time_payload(instance_id: str, shutdown_time: int, state: Sessi
     }
 
 
+def trust_or_temporary_device_payload(
+    access_ticket: str,
+    device: DeviceProfile,
+    *,
+    is_temporary: int = 0,
+) -> dict[str, Any]:
+    """Bind current device as permanent trusted (0) or temporary (1) before verifyAccessTicket."""
+    return merge_common_params(
+        {
+            "accessTicket": access_ticket,
+            "isTemporary": 1 if int(is_temporary) else 0,
+        },
+        device,
+    )
+
+
+def verify_access_ticket_payload(access_ticket: str, device: DeviceProfile | None = None) -> dict[str, Any]:
+    return merge_common_params({"accessTicket": access_ticket}, device)
+
+
+def logout_payload(state: SessionState, device: DeviceProfile | None = None) -> dict[str, Any]:
+    return merge_common_params(
+        {
+            "accessToken": state.access_token or "",
+            "companyCode": (device.company_code if device else "ECloud") or "ECloud",
+        },
+        device,
+    )
+
+
+def get_trust_device_list_payload(state: SessionState, device: DeviceProfile | None = None) -> dict[str, Any]:
+    return merge_common_params({"accessToken": state.access_token or ""}, device)
+
+
+def delete_trust_device_payload(
+    device_uid: str,
+    state: SessionState,
+    device: DeviceProfile | None = None,
+) -> dict[str, Any]:
+    return merge_common_params(
+        {
+            "accessToken": state.access_token or "",
+            "deviceUid": device_uid,
+        },
+        device,
+    )
+
+
 def session_status_payload(
     *,
     connect_status_items: Iterable[dict[str, Any]],
-    login_status: str,
+    login_status: str = LOGIN_STATUS_ONLINE,
     login_uid: str | None,
     state: SessionState,
+    device: DeviceProfile | None = None,
 ) -> dict[str, Any]:
-    return {
-        "accessToken": state.access_token or "",
-        "loginUid": login_uid or "",
-        "loginStatus": login_status,  # APK enum: 0 / 1 / 3 / ""
-        "connectList": list(connect_status_items),
-    }
+    return merge_common_params(
+        {
+            "accessToken": state.access_token or "",
+            "loginUid": login_uid or "",
+            "loginStatus": login_status,  # CEM wire enum: "0"=login, "1"=logout, "3"=silent
+            "connectList": list(connect_status_items),
+        },
+        device,
+    )
 
 
 def connect_item(connect_id: str, connect_status: bool | str) -> dict[str, Any]:

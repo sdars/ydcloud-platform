@@ -52,6 +52,11 @@ docker compose up -d --no-build --pull never
 访问 `http://<host>:55088`。`ADMIN_PASSWORD` 未设置时后端会拒绝启动；管理密码、
 代理口令和 CEM PEM 只通过 0600 挂载文件注入，不写入镜像层。
 
+Compose 默认只监听控制台端口 `55088`。桌面连接使用云端下发的网关，不需要本机监听 `18899`。
+只有已部署独立隧道时才在 `data/proxy.env` 同时填写 `YD_CAG_HOST` 和 `YD_CAG_PORT`。
+升级旧版时，如需保留原有隧道，请在重建容器前显式填写这两项。不要将其指向控制台。
+详见[桌面网关不可用](docs/keepalive-boundaries.md#桌面网关不可用)。
+
 ## Docker
 
 部署机只运行已验证的镜像。设置 `YD_BUILD_HOST` 为专用编译机的 SSH 地址后，

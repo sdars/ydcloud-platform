@@ -89,7 +89,7 @@ class JsonBoundaryTests(unittest.TestCase):
         self.assertEqual(status, 200)
         self.assertEqual(response["state"], "OK")
 
-    def test_stale_session_release_sends_false_and_login_zero(self) -> None:
+    def test_stale_session_release_disconnects_without_logging_out(self) -> None:
         bridge_dir = ROOT / "bridge"
         if str(bridge_dir) not in sys.path:
             sys.path.insert(0, str(bridge_dir))

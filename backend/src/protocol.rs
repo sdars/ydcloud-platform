@@ -1,7 +1,6 @@
 use anyhow::{anyhow, Context, Result};
 use crate::db::CloudAccount;
 use serde_json::{json, Value};
-use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Arc;
@@ -127,7 +126,7 @@ impl ProtocolBridge {
         account_id: &str,
         command: &str,
         args: &[&str],
-        env_vars: HashMap<String, String>,
+        auth: Option<Value>,
     ) -> Result<BridgeResult> {
         std::fs::create_dir_all(runtime_dir)?;
         let day = chrono::Local::now().format("%Y-%m-%d").to_string();
@@ -146,13 +145,21 @@ impl ProtocolBridge {
         for a in args {
             cmd.arg(a);
         }
-        cmd.envs(env_vars)
+        cmd.stdin(if auth.is_some() { Stdio::piped() } else { Stdio::null() })
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .kill_on_drop(true);
 
         let budget = bridge_timeout();
-        let output = timeout(budget, cmd.output())
+        let output = timeout(budget, async {
+            let mut child = cmd.spawn()?;
+            if let Some(data) = auth {
+                let mut pipe = child.stdin.take().context("missing login stdin")?;
+                pipe.write_all(&serde_json::to_vec(&data)?).await?;
+                pipe.shutdown().await?;
+            }
+            Ok::<_, anyhow::Error>(child.wait_with_output().await?)
+        })
             .await
             .map_err(|_| anyhow!("protocol bridge timeout after {}s", budget.as_secs()))?
             .context("run protocol bridge")?;
@@ -223,13 +230,11 @@ impl ProtocolBridge {
             owned.push(v.to_string());
         }
         let refs: Vec<&str> = owned.iter().map(|s| s.as_str()).collect();
-        self.run(runtime_dir, account_id, "init-account", &refs, HashMap::new()).await
+        self.run(runtime_dir, account_id, "init-account", &refs, None).await
     }
 
     pub async fn password_login_direct(&self, runtime_dir: &Path, account_id: &str, password: &str) -> Result<BridgeResult> {
-        let mut env = HashMap::new();
-        env.insert("YD_PW".into(), password.to_string());
-        self.run(runtime_dir, account_id, "password-login", &[account_id], env).await
+        self.run(runtime_dir, account_id, "password-login", &[account_id], Some(json!({"password": password}))).await
     }
 
     pub async fn send_sms(&self, runtime_dir: &Path, account_id: &str, code_type: &str, mobile: Option<&str>) -> Result<BridgeResult> {
@@ -239,39 +244,37 @@ impl ProtocolBridge {
             owned.push(m.to_string());
         }
         let refs: Vec<&str> = owned.iter().map(|s| s.as_str()).collect();
-        self.run(runtime_dir, account_id, "send-sms", &refs, HashMap::new()).await
+        self.run(runtime_dir, account_id, "send-sms", &refs, None).await
     }
 
     pub async fn sms_login(&self, runtime_dir: &Path, account_id: &str, code: &str, mobile: Option<&str>) -> Result<BridgeResult> {
-        let mut owned = vec![account_id.to_string(), "--code".into(), code.to_string()];
+        let mut owned = vec![account_id.to_string()];
         if let Some(m) = mobile {
             owned.push("--mobile".into());
             owned.push(m.to_string());
         }
         let refs: Vec<&str> = owned.iter().map(|s| s.as_str()).collect();
-        self.run(runtime_dir, account_id, "sms-login", &refs, HashMap::new()).await
+        self.run(runtime_dir, account_id, "sms-login", &refs, Some(json!({"code": code}))).await
     }
 
     pub async fn trust_device(&self, runtime_dir: &Path, account_id: &str, code: &str, mobile: Option<&str>) -> Result<BridgeResult> {
-        let mut owned = vec![account_id.to_string(), "--code".into(), code.to_string()];
+        let mut owned = vec![account_id.to_string()];
         if let Some(m) = mobile {
             owned.push("--mobile".into());
             owned.push(m.to_string());
         }
         let refs: Vec<&str> = owned.iter().map(|s| s.as_str()).collect();
-        self.run(runtime_dir, account_id, "trust-device", &refs, HashMap::new()).await
+        self.run(runtime_dir, account_id, "trust-device", &refs, Some(json!({"code": code}))).await
     }
 
     pub async fn two_factor(&self, runtime_dir: &Path, account_id: &str, code: &str, password: &str, mobile: Option<&str>) -> Result<BridgeResult> {
-        let mut env = HashMap::new();
-        env.insert("YD_PW".into(), password.to_string());
-        let mut owned = vec![account_id.to_string(), "--code".into(), code.to_string()];
+        let mut owned = vec![account_id.to_string()];
         if let Some(m) = mobile {
             owned.push("--mobile".into());
             owned.push(m.to_string());
         }
         let refs: Vec<&str> = owned.iter().map(|s| s.as_str()).collect();
-        self.run(runtime_dir, account_id, "two-factor", &refs, env).await
+        self.run(runtime_dir, account_id, "two-factor", &refs, Some(json!({"code": code, "password": password}))).await
     }
 
     pub async fn discover(&self, runtime_dir: &Path, account_id: &str, save_first: bool) -> Result<BridgeResult> {
@@ -280,7 +283,7 @@ impl ProtocolBridge {
             owned.push("--save-first".into());
         }
         let refs: Vec<&str> = owned.iter().map(|s| s.as_str()).collect();
-        self.run(runtime_dir, account_id, "discover", &refs, HashMap::new()).await
+        self.run(runtime_dir, account_id, "discover", &refs, None).await
     }
 
     pub async fn select_machine(
@@ -304,13 +307,11 @@ impl ProtocolBridge {
             resource_pool_uid.to_string(),
         ];
         let refs: Vec<&str> = owned.iter().map(|s| s.as_str()).collect();
-        self.run(runtime_dir, account_id, "select-machine", &refs, HashMap::new()).await
+        self.run(runtime_dir, account_id, "select-machine", &refs, None).await
     }
 
-    pub async fn operate(&self, runtime_dir: &Path, account_id: &str, operate: &str) -> Result<BridgeResult> {
-        let owned = vec![account_id.to_string(), "--operate".into(), operate.to_string()];
-        let refs: Vec<&str> = owned.iter().map(|s| s.as_str()).collect();
-        self.run(runtime_dir, account_id, "operate", &refs, HashMap::new()).await
+    pub async fn operate(&self, runtime_dir: &Path, account: &CloudAccount, operate: &str) -> Result<BridgeResult> {
+        self.account_request("operate", runtime_dir, account, Some(operate)).await
     }
 
     pub async fn status(&self, runtime_dir: &Path, account_id: &str) -> Result<BridgeResult> {
@@ -320,31 +321,76 @@ impl ProtocolBridge {
     }
 
     pub async fn update_account(&self, runtime_dir: &Path, account: &CloudAccount) -> Result<BridgeResult> {
-        self.account_request("update-account", runtime_dir, account).await
+        self.account_request("update-account", runtime_dir, account, None).await
     }
 
     pub async fn stop_session(&self, runtime_dir: &Path, account_id: &str) -> Result<BridgeResult> {
-        self.run(runtime_dir, account_id, "stop-session", &[account_id], HashMap::new()).await
+        self.run(runtime_dir, account_id, "stop-session", &[account_id], None).await
+    }
+
+    // Keep routine ticks credential-free. Only a one-shot recovery request
+    // uses the existing worker pipe, never argv, the environment or logs.
+    pub async fn recover_login(&self, runtime_dir: &Path, id: &str, password: &str) -> Result<BridgeResult> {
+        let day = chrono::Local::now().format("%Y-%m-%d").to_string();
+        self.request(json!({
+            "command": "recover-login", "runtime": runtime_dir, "account_id": id,
+            "log_dir": self.log_root.join(day).join(id), "password": password,
+        })).await
     }
 
     pub async fn keepalive_tick(&self, runtime_dir: &Path, account: &CloudAccount) -> Result<BridgeResult> {
-        self.account_request("keepalive-tick", runtime_dir, account).await
+        self.account_request("keepalive-tick", runtime_dir, account, None).await
     }
 
-    async fn account_request(&self, command: &str, runtime_dir: &Path, account: &CloudAccount) -> Result<BridgeResult> {
+    pub async fn refresh_session(&self, runtime_dir: &Path, account: &CloudAccount) -> Result<BridgeResult> {
+        self.account_request("refresh-session", runtime_dir, account, None).await
+    }
+
+    pub async fn trust_devices(&self, runtime_dir: &Path, account: &CloudAccount) -> Result<BridgeResult> {
+        self.account_request("trust-devices", runtime_dir, account, None).await
+    }
+
+    pub async fn trust_device_delete(
+        &self,
+        runtime_dir: &Path,
+        account: &CloudAccount,
+        device_uid: &str,
+        allow_current: bool,
+    ) -> Result<BridgeResult> {
         let day = chrono::Local::now().format("%Y-%m-%d").to_string();
         self.request(json!({
-            "command": command, "runtime": runtime_dir, "account_id": account.id,
+            "command": "trust-device-delete", "runtime": runtime_dir, "account_id": account.id,
             "log_dir": self.log_root.join(day).join(&account.id),
+            "device_uid": device_uid, "allow_current": allow_current,
             "settings": {
                 "mode": account.mode, "interval_seconds": account.interval_seconds,
+                "auto_power_on": false,
                 "machine_id": account.machine_id, "machine_name": account.machine_name,
                 "instance_id": account.instance_id, "resource_pool_uid": account.resource_pool_uid
             }
         })).await
     }
 
+    async fn account_request(&self, command: &str, runtime_dir: &Path, account: &CloudAccount, operate: Option<&str>) -> Result<BridgeResult> {
+        let day = chrono::Local::now().format("%Y-%m-%d").to_string();
+        let mut request = json!({
+            "command": command, "runtime": runtime_dir, "account_id": account.id,
+            "log_dir": self.log_root.join(day).join(&account.id),
+            "settings": {
+                "mode": account.mode, "interval_seconds": account.interval_seconds,
+                // Send the current grant only on enabled ticks, never via cached runtime config.
+                "auto_power_on": command == "keepalive-tick" && account.enabled && account.auto_power_on
+                    && !account.awaiting_login() && account.machine_id.as_deref().is_some_and(|id| !id.trim().is_empty())
+                    && account.resource_pool_uid.as_deref().unwrap_or("").is_empty(),
+                "machine_id": account.machine_id, "machine_name": account.machine_name,
+                "instance_id": account.instance_id, "resource_pool_uid": account.resource_pool_uid
+            }
+        });
+        if let Some(op) = operate { request["operate"] = json!(op); }
+        self.request(request).await
+    }
+
     pub async fn logout(&self, runtime_dir: &Path, account_id: &str) -> Result<BridgeResult> {
-        self.run(runtime_dir, account_id, "logout", &[account_id], HashMap::new()).await
+        self.run(runtime_dir, account_id, "logout", &[account_id], None).await
     }
 }

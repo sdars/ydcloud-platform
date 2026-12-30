@@ -8,8 +8,11 @@ import tempfile
 import threading
 import time
 import unittest
+from ipaddress import ip_address
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
+
+from requests.exceptions import ReadTimeout
 
 ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
@@ -24,6 +27,7 @@ from ydcloudpc.desktop_session import (  # noqa: E402
     _status_has_desktop_tls,
 )
 from ydcloudpc.models import SessionState  # noqa: E402
+from ydcloudpc import csap  # noqa: E402
 from ydcloudpc.desktop_holder import write_reconnect_marker  # noqa: E402
 from ydcloudpc.recovery import (  # noqa: E402
     CAG_AUTH_FAILED,
@@ -32,13 +36,73 @@ from ydcloudpc.recovery import (  # noqa: E402
     TLS_STREAM_DESYNC,
     backoff_seconds,
     classify_desktop_failure,
+    local_gateway_listening,
 )
 from ydcloudpc.tls13_client import (  # noqa: E402
     TLS13Client,
     TLS13Error,
     _KeyState,
+    _RecordReader,
     _hkdf_expand_label,
 )
+
+
+class GatewayTests(unittest.TestCase):
+    def test_loopback_lookup_matches_family_address_port_and_listen_state(self):
+        def row(ip, port=18899, state="0A"):
+            packed = ip_address(ip).packed
+            words = struct.unpack(f"={len(packed) // 4}I", packed)
+            address = "".join(f"{word:08X}" for word in words)
+            return f" 0: {address}:{port:04X} 00000000:0000 {state}\n"
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            v4, v6 = root / "tcp", root / "tcp6"
+            header = " sl local_address rem_address st\n"
+            check = lambda host="127.0.0.1", port="18899": local_gateway_listening(host, port, proc_net=root)
+            self.assertIsNone(check())
+            v4.write_text(header + row("127.0.0.2") + row("127.0.0.1", 18898) + row("127.0.0.1", state="01"))
+            self.assertIsNone(check())  # no IPv6 table: dual-stack unknown
+            v6.write_text(header)
+            self.assertIs(check("localhost"), False)
+            v6.write_text(header + row("::1"))
+            self.assertIs(check("LOCALHOST."), True)
+            self.assertIs(check(), False)
+            self.assertIs(check("::1"), True)
+            self.assertIs(check("127.0.0.2"), True)
+            self.assertIsNone(check("example.invalid"))
+            self.assertIsNone(check("192.0.2.1"))
+            self.assertIsNone(check(port=""))
+            self.assertIsNone(check(port="65536"))
+            v6.write_text(header + row("::"))
+            self.assertIsNone(check())
+            v6.write_text(header + row("::ffff:127.0.0.1"))
+            self.assertIs(check(), True)
+            v4.write_text(header + row("0.0.0.0"))
+            self.assertIs(check(), True)
+            v4.write_text(header + "unreadable\n")
+            self.assertIsNone(check())
+
+    def test_gateway_timeout_closes_only_owned_pools_and_never_logs_payloads(self):
+        target = csap.CsapTarget("private-machine", cag_addr="private.invalid", csap_host="private-host")
+        with tempfile.TemporaryDirectory() as directory, patch.object(csap.requests, "Session") as factory, patch.object(
+            csap, "build_csap_request", return_value=({}, {"private": True})
+        ):
+            owned = factory.return_value
+            owned.post.side_effect = ReadTimeout("private-url")
+            with self.assertRaises(ReadTimeout):
+                csap.fetch_connect_str(target, retries=0, log_dir=directory)
+            owned.close.assert_called_once()
+            owned.post.assert_called_once()
+            external = Mock()
+            external.post.return_value.status_code = 503
+            external.post.return_value.json.return_value = {"error": "private response"}
+            with self.assertRaises(csap.CsapError):
+                csap.fetch_connect_str(target, session=external, log_dir=directory)
+            external.close.assert_not_called()
+            records = [json.loads(p.read_text()) for p in Path(directory).glob("*.json")]
+            self.assertCountEqual([r["statusCode"] for r in records], [0, 503])
+            self.assertNotIn("private", str(records))
 
 
 class RecoveryClassificationTests(unittest.TestCase):
@@ -88,15 +152,29 @@ class RecoveryClassificationTests(unittest.TestCase):
         client.key_updates_sent = 0
         client.telemetry = {}
 
-        class Reader:
-            def read_record(self):
-                return 109, 0x8B5D, b"\x6d\x8b\x5d\x38\x8a", b""
-
-        client._reader = Reader()
+        sock = Mock()
+        sock.recv.return_value = b"\x6d\x8b\x5d\x38\x8a"
+        client._reader = _RecordReader(sock, client.telemetry)
         with self.assertRaises(TLS13Error):
             client._read_app_record()
+        sock.recv.assert_called_once_with(5)
         self.assertTrue(client.telemetry["stream_desync"])
         self.assertEqual(client.telemetry["desync_record_type"], 109)
+
+    def test_completed_negotiation_cannot_override_tls_failure(self):
+        session = DesktopSession(ag_ip="127.0.0.1", proxy_mode=True, connected=True, ice_sent=True,
+                                 main_linked=True, ticket_ok=True, main_init_seen=True)
+        session._ssl = Mock(spec=["close", "telemetry"], telemetry={"stream_desync": True, "partial_record_timeouts": 2})
+        with patch.object(threading, "Thread") as thread:
+            self.assertFalse(session._start_hold_if_ready({}))
+            thread.assert_not_called()
+        st = session.status()
+        self.assertFalse(st["connected"] or st["auth_complete"])
+        self.assertEqual(st["tls_partial_record_timeouts"], 2)
+        self.assertEqual(st["auth_stage"], "closed")
+        self.assertEqual(classify_desktop_failure(st), TLS_STREAM_DESYNC)
+        session.close()
+        self.assertTrue(session.status()["tls_stream_desync"])
 
     def test_holder_does_not_reconnect_in_process_after_live_drop(self) -> None:
         source = (ROOT / "ydcloudpc" / "desktop_holder.py").read_text(encoding="utf-8")
@@ -139,6 +217,10 @@ class RecoveryClassificationTests(unittest.TestCase):
             self.assertFalse(marker["server_disconnect_sent"])
             self.assertFalse(marker["clean_teardown"])
 
+            write_reconnect_marker(status_path, {"server_disconnect_sent": True, "tls_stream_desync": True})
+            marker = json.loads((Path(tmp) / "reconnect_marker.json").read_text(encoding="utf-8"))
+            self.assertFalse(marker["clean_teardown"])
+
             write_reconnect_marker(status_path, {"server_disconnect_sent": True})
             marker = json.loads((Path(tmp) / "reconnect_marker.json").read_text(encoding="utf-8"))
             self.assertTrue(marker["server_disconnect_sent"])
@@ -166,6 +248,30 @@ class RecoveryClassificationTests(unittest.TestCase):
         self.assertEqual(old.desktop_fail_streak, 0)
         new = SessionState.from_json({"access_token": "t", "desktop_fail_streak": 2, "future": 1})
         self.assertEqual(new.desktop_fail_streak, 2)
+
+    def test_failed_main_link_does_not_start_a_hold_thread_or_report_holding(self) -> None:
+        for info, hint in [({}, "未收到"), ({"main_rx_len": 1}, "不完整"),
+                           ({"main_parsed": {"error_code": 7}}, "拒绝"),
+                           ({"main_tunnel_error": "private"}, "出错")]:
+            session = DesktopSession(ag_ip="127.0.0.1", proxy_mode=True, connected=True, tls_app_rx=2384)
+            with patch.object(threading, "Thread") as thread:
+                self.assertFalse(session._start_hold_if_ready(info))
+                thread.assert_not_called()
+            self.assertEqual(session.auth_stage, "main_link_failed")
+            self.assertIn(hint, session.last_error)
+            self.assertNotIn("private", session.last_error)
+            self.assertEqual(session.status()["session_uptime_sec"], 0)
+
+    def test_closed_session_retains_final_uptime_and_stops_counting(self) -> None:
+        session = DesktopSession(ag_ip="127.0.0.1", proxy_mode=True, connected=True, main_linked=True,
+                                 main_init_seen=True, ticket_ok=True)
+        with patch.object(threading, "Thread") as thread, patch.object(time, "time", return_value=1000):
+            self.assertTrue(session._start_hold_if_ready({}))
+            thread.return_value.start.assert_called_once()
+        with patch.object(time, "time", return_value=4600):
+            session._mark_close("closed")
+        self.assertFalse(session.status()["connected"])
+        self.assertEqual(session.status()["session_uptime_sec"], 3600)
 
     def test_desktop_session_exposes_upstream_failure(self) -> None:
         session = DesktopSession(ag_ip="127.0.0.1")
@@ -248,6 +354,10 @@ class ProxyHeartbeatTests(unittest.TestCase):
         import protocol_bridge  # noqa: E402
 
         self.assertFalse(hasattr(protocol_bridge, "_maybe_restart_dataplane"))
+        # The only automated power path may boot, never reboot/shutdown/reload.
+        boot = inspect.getsource(protocol_bridge._auto_boot)
+        self.assertEqual(boot.count("resource_operate("), 1)
+        self.assertIn('resource_operate("available")', boot)
         for func in (
             protocol_bridge._record_desktop_failure,
             protocol_bridge.cmd_keepalive_tick,
@@ -370,6 +480,30 @@ class TlsKeyUpdateWireTests(unittest.TestCase):
         client._sock = Sock()
         client._reader = self._records(*records)
         return client
+
+    def test_read_timeout_never_advances_record_sequence(self) -> None:
+        client = self._client()
+        first = client._encrypt_record(b"first", 23, client._server_app, 0)
+        second = client._encrypt_record(b"second", 23, client._server_app, 1)
+        sock = Mock()
+        sock.recv.side_effect = [first[:5], first[5:8], TimeoutError(), first[8:], second[:5], second[5:]]
+        client._reader = _RecordReader(sock, client.telemetry)
+        with self.assertRaises(TimeoutError):
+            client.recv(1024)
+        self.assertEqual(client._server_app_seq, 0)
+        self.assertEqual(client.recv(2), b"fi")
+        self.assertEqual(client.recv(1024), b"rst")
+        self.assertEqual(client.recv(1024), b"second")
+        self.assertEqual(client._server_app_seq, 2)
+        self.assertEqual(client.telemetry["app_records_rx"], 2)
+        self.assertEqual(client.telemetry["partial_record_timeouts"], 1)
+
+    def test_write_timeout_during_recv_is_not_a_read_deadline(self) -> None:
+        client = self._client()
+        with patch.object(client._sock, "sendall", side_effect=TimeoutError()):
+            with self.assertRaisesRegex(TLS13Error, "write timed out"):
+                client._send_key_update(0)
+        self.assertEqual(client.key_updates_sent, 0)
 
     def test_key_update_not_requested_changes_receive_key(self) -> None:
         probe = self._client()

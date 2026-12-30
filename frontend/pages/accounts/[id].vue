@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import type {
   AccountDetailPayload, CloudAccount, DiscoverPayload, JobLog, MachineCandidate,
-  ProtocolDesktopStatus, Tenant
+  ProtocolDesktopStatus, Tenant, TrustDevice, TrustDeviceList
 } from '~/types/api'
 
 definePageMeta({ title: '云账号详情' })
@@ -9,7 +9,7 @@ useHead({ title: '云账号详情' })
 
 type TabKey = 'overview' | 'session' | 'diagnostics'
 type VerifyMode = 'sms' | 'trust' | 'two-factor'
-type ConfirmKey = 'disable' | 'delete' | 'shutdown' | 'restart' | 'reload'
+type ConfirmKey = 'enableBoot' | 'disableBoot' | 'disable' | 'delete' | 'shutdown' | 'restart' | 'reload'
 type OperationKey = 'available' | 'shutdown' | 'restart' | 'reload' | 'connect' | 'checkDetail' | 'practicalFunction'
 
 const route = useRoute()
@@ -19,7 +19,7 @@ const auth = useAuth()
 const toast = useToast()
 const {
   formatDate, relativeTime, statusMeta, modeLabel, authTypeLabel, maskIdentity,
-  maskIdentifier, maskPhone, formatBytes, channelLabel, desktopStage, actionLabel, logSummary, safeText, safeDisplay
+  loginPaused, cloudLoginState, ticketRotationLabel, exchangeNotice, refreshOutcome, closeKind, maskIdentifier, maskPhone, formatBytes, channelLabel, desktopStage, actionLabel, logSummary, safeText, safeDisplay
 } = useFormatters()
 
 const accountId = computed(() => String(route.params.id || ''))
@@ -48,7 +48,7 @@ const logDrawerOpen = ref(false)
 const selectedLog = ref<JobLog | null>(null)
 const menuOpen = ref(false)
 const menuRoot = ref<HTMLElement | null>(null)
-const pendingConfirm = ref<{ key: ConfirmKey; title: string; message: string; label: string } | null>(null)
+const pendingConfirm = ref<{ key: ConfirmKey; accountId: string; target: ReturnType<typeof operationTarget>; title: string; message: string; label: string } | null>(null)
 const confirmBusy = ref(false)
 
 const tabs: Array<{ key: TabKey; label: string; icon: string }> = [
@@ -70,25 +70,40 @@ const operations: Array<{ key: OperationKey; label: string; description: string;
 const account = computed(() => detail.value?.account || null)
 const protocol = computed(() => detail.value?.protocol || null)
 const protocolData = computed(() => protocol.value?.data || null)
+const runtimeIncomplete = computed(() => protocolData.value?.auth_reason === 'runtime_incomplete')
 const desktop = computed<ProtocolDesktopStatus | null>(() => protocolData.value?.desktop || null)
 const protocolState = computed(() => protocolData.value?.state || null)
+const rotationLabel = computed(() => ticketRotationLabel(protocolState.value?.ticket_rotation))
+const trustDevices = ref<TrustDeviceList | null>(null)
+const trustLoading = ref(false)
+const trustError = ref('')
+const trustRemoving = ref('')
+const tokenClaims = computed(() => protocolState.value?.token_claims || {})
+const ticketClaims = computed(() => protocolState.value?.ticket_claims || {})
+const authMetaEntries = computed(() => Object.entries(protocolState.value?.auth_meta || {}))
+const trustRows = computed<TrustDevice[]>(() => trustDevices.value?.devices || [])
 const tenantName = computed(() => {
   if (!account.value || !auth.isAdmin.value) return ''
   return safeDisplay(tenants.value.find((tenant) => tenant.id === account.value?.tenant_id)?.display_name || '未知租户')
 })
 const accountStatusTone = computed(() => statusMeta(account.value?.status).tone)
 const recommendedVerify = computed<VerifyMode | 'password' | ''>(() => {
-  if (!account.value) return ''
+  if (!account.value || account.value.status === 'ticket_pending') return ''
   if (account.value.status === 'need_trust') return 'trust'
   if (account.value.status === 'need_sms') return 'two-factor'
-  if (!protocolState.value?.has_token) return 'password'
+  const state = protocolState.value
+  if (loginPaused(account.value.status) || state?.auth_required || (state?.has_token === false && state.has_ticket === false)) {
+    return account.value.auth_type === 'sms' ? 'sms' : 'password'
+  }
   return ''
 })
 const hasMachine = computed(() => Boolean(account.value?.machine_id))
 
 const gateItems = computed(() => [
   { label: '访问凭据', ok: Boolean(protocolState.value?.has_token) },
-  { label: '访问票据', ok: Boolean(protocolState.value?.has_ticket) },
+  { label: '登录票据', ok: Boolean(protocolState.value?.has_ticket) },
+  { label: '永久可信设备', ok: Boolean(protocolState.value?.device_trusted) },
+  { label: '双向流通道', ok: Boolean(protocolState.value?.double_stream_ok) },
   { label: '安全通道', ok: Boolean(desktop.value?.tls) },
   { label: '主链路', ok: Boolean(desktop.value?.main_linked) },
   { label: '认证完成', ok: Boolean(desktop.value?.auth_complete) },
@@ -124,6 +139,60 @@ function metricDisplay(value: string) {
 
 function setBusy(key: string) { actionBusy.value = key }
 function clearBusy() { actionBusy.value = '' }
+
+function claimValue(value: unknown): string {
+  if (value === null || value === undefined || value === '') return '未返回'
+  if (typeof value === 'number') {
+    if (value > 1_000_000_000) return formatDate(value * 1000)
+    return String(value)
+  }
+  if (typeof value === 'object') return JSON.stringify(value)
+  return safeText(String(value))
+}
+
+function claimSeconds(value: unknown): string {
+  const n = Number(value)
+  if (!Number.isFinite(n) || n <= 0) return '未返回'
+  return Math.floor(n / 60) + ' 分钟'
+}
+
+async function loadTrustDevices() {
+  if (!account.value) return
+  if (!protocolState.value?.has_token) { trustDevices.value = null; trustError.value = ''; return }
+  trustLoading.value = true
+  try {
+    trustDevices.value = await request<TrustDeviceList>('/api/accounts/' + account.value.id + '/trust-devices')
+    trustError.value = ''
+  } catch (error: unknown) {
+    trustError.value = error instanceof Error ? error.message : '可信设备列表加载失败'
+    trustDevices.value = null
+  } finally {
+    trustLoading.value = false
+  }
+}
+
+async function removeTrustDevice(device: TrustDevice) {
+  if (!account.value || trustRemoving.value) return
+  const uid = String(device.device_uid || '')
+  if (!uid) return
+  if (device.is_current_device) {
+    toast.error('当前设备受保护', '当前设备正在用于保活，不能直接移除。请先停止当前设备或人工确认。')
+    return
+  }
+  trustRemoving.value = uid
+  try {
+    await request('/api/accounts/' + account.value.id + '/trust-devices/delete', {
+      method: 'POST', body: { device_uid: uid }
+    })
+    toast.success('可信设备已移除', device.device_name ? safeDisplay(device.device_name) : '列表已更新')
+    await load()
+    await loadTrustDevices()
+  } catch (error: unknown) {
+    toast.error('移除可信设备失败', error instanceof Error ? error.message : '请稍后重试')
+  } finally {
+    trustRemoving.value = ''
+  }
+}
 
 function selectTab(tab: TabKey) {
   activeTab.value = tab
@@ -182,13 +251,42 @@ async function refreshAll(initial = false) {
   await Promise.all([load(initial), loadLogs()])
 }
 
+async function refreshSession() {
+  if (!account.value || actionBusy.value) return
+  setBusy('refresh-session')
+  try {
+    const res = await request<CloudAccount | { account: CloudAccount; result?: Record<string, unknown> }>(
+      `/api/accounts/${account.value.id}/refresh-session`,
+      { method: 'POST' }
+    )
+    // HTTP 202 returns the waiting account itself, not a confirmed result.
+    const updated = 'account' in res ? res.account : res
+    const result = 'account' in res ? res.result : undefined
+    if (detail.value) detail.value.account = updated
+    const outcome = refreshOutcome(updated.status, result)
+    if (outcome === 'pending') toast.info(statusMeta(updated.status).label, exchangeNotice(updated))
+    else if (outcome === 'confirmed') toast.success('访问凭据已更新', ticketRotationLabel(result?.ticket_rotation) || '登录状态上报已确认')
+    else toast.info('刷新结果待确认', '尚未收到有效的登录状态回执。')
+    await refreshAll(false)
+  } catch (error: unknown) {
+    toast.error('凭据刷新未完成', error instanceof Error ? error.message : '请稍后重试')
+    await load(false)
+  } finally {
+    clearBusy()
+  }
+}
+
 async function connectNow() {
   if (!account.value || actionBusy.value) return
   setBusy('connect-now')
   try {
     const updated = await request<CloudAccount>(`/api/accounts/${account.value.id}/connect-now`, { method: 'POST' })
     if (detail.value) detail.value.account = updated
-    toast.success('保活已执行', '账号运行状态已同步')
+    if (updated.status === 'ticket_pending') toast.info(statusMeta(updated.status).label, exchangeNotice(updated))
+    else if (updated.status === 'power_starting') toast.info('云桌面正在启动', '开机不代表已连接，请等待云端就绪。')
+    else if (updated.status === 'control_error') toast.info('状态上报异常', safeText(updated.last_error))
+    else if (['logged_in', 'ready'].includes(updated.status)) toast.info('已登录', '等待下次守护确认桌面连接')
+    else toast.success('保活已执行', '账号运行状态已同步')
     await refreshAll(false)
   } catch (error: unknown) {
     toast.error('保活未完成', error instanceof Error ? error.message : '请稍后重试')
@@ -217,9 +315,16 @@ async function submitPasswordLogin() {
     if (detail.value) detail.value.account = updated
     passwordOpen.value = false
     passwordValue.value = ''
-    toast.success('密码登录已执行', statusMeta(updated.status).label)
-    if (updated.status === 'need_trust') openVerification('trust')
-    else if (updated.status === 'need_sms') openVerification('two-factor')
+    if (updated.status === 'ticket_pending') {
+      toast.info(statusMeta(updated.status).label, exchangeNotice(updated))
+    } else if (updated.status === 'need_trust' || updated.status === 'need_sms') {
+      toast.info(statusMeta(updated.status).label, '请手动发送并填写验证码')
+      openVerification(updated.status === 'need_trust' ? 'trust' : 'two-factor')
+    } else if (['logged_in', 'ready'].includes(updated.status)) {
+      toast.success('密码登录成功')
+    } else {
+      toast.error('密码登录未完成', safeText(updated.last_error || statusMeta(updated.status).label))
+    }
     await refreshAll(false)
   } catch (error: unknown) {
     passwordError.value = error instanceof Error ? error.message : '密码登录未完成'
@@ -227,6 +332,12 @@ async function submitPasswordLogin() {
   } finally {
     clearBusy()
   }
+}
+
+function resumeLogin() {
+  const mode = recommendedVerify.value
+  if (mode && mode !== 'password') openVerification(mode)
+  else openPasswordLogin()
 }
 
 function openVerification(mode: VerifyMode) {
@@ -246,6 +357,7 @@ async function discoverMachines() {
     await load(false)
   } catch (error: unknown) {
     toast.error('发现云桌面失败', error instanceof Error ? error.message : '请确认账号已登录后重试')
+    await load(false)
   } finally {
     machineLoading.value = false
     clearBusy()
@@ -256,21 +368,37 @@ async function handleMachineSelected() {
   await refreshAll(false)
 }
 
+function operationTarget(current: CloudAccount) {
+  return {
+    machine_id: current.machine_id ?? '',
+    instance_id: current.instance_id ?? '',
+    resource_pool_uid: current.resource_pool_uid ?? ''
+  }
+}
+
 function askConfirmation(key: ConfirmKey) {
+  if (!account.value) return
   menuOpen.value = false
   const map: Record<ConfirmKey, { title: string; message: string; label: string }> = {
-    disable: { title: '停用账号守护', message: '停用后，调度器将不再为该账号执行自动保活，已有会话不会被主动断开。可随时重新开启。', label: '停用守护' },
+    enableBoot: { title: '允许自动开机？', message: '守护开启时，云端确认该桌面已关机就会尝试开机，可能产生费用。通过其他客户端关机也可能被唤醒。平台内手动关机会取消此设置。', label: '允许自动开机' },
+    disableBoot: { title: '关闭自动开机？', message: '不会关闭当前桌面。下次关机后需手动开机。', label: '关闭自动开机' },
+    disable: { title: '停用账号守护', message: '停用后，调度器将不再为该账号执行自动保活，并会断开当前桌面会话。可随时重新开启。', label: '停用守护' },
     delete: { title: '删除云账号', message: '删除会停止桌面会话、注销协议运行环境并移除本地运行目录。该操作不可撤销，账号需重新接入才能恢复。', label: '确认删除' },
-    shutdown: { title: '确认关闭云桌面', message: '关机请求将直接发送到当前云桌面实例，正在运行的任务可能中断。请确认桌面内没有未保存的工作。', label: '确认关机' },
+    shutdown: { title: '确认关闭云桌面', message: '关机请求将直接发送到当前云桌面实例，正在运行的任务可能中断。请先保存工作。提交关机时会关闭该桌面的自动开机设置。', label: '确认关机' },
     restart: { title: '确认重启云桌面', message: '重启会中断当前桌面会话与运行中的任务，随后由云端重新启动实例。', label: '确认重启' },
     reload: { title: '确认系统重装', message: '系统重装会重建云桌面系统环境，本机数据可能被清除且无法撤销。请确认已完成必要备份。', label: '确认重装' }
   }
-  pendingConfirm.value = { key, ...map[key] }
+  pendingConfirm.value = { key, accountId: account.value.id, target: operationTarget(account.value), ...map[key] }
 }
 
 async function executeConfirmed() {
   if (!account.value || !pendingConfirm.value || confirmBusy.value) return
-  const key = pendingConfirm.value.key
+  const { key, target, accountId: originalId } = pendingConfirm.value
+  if (originalId !== account.value.id || originalId !== accountId.value) {
+    pendingConfirm.value = null
+    toast.error('账号已变化', '请重新确认操作目标。')
+    return
+  }
   confirmBusy.value = true
   try {
     if (key === 'delete') {
@@ -280,18 +408,28 @@ async function executeConfirmed() {
       await router.replace('/accounts')
       return
     }
-    if (key === 'disable') {
+    if (key === 'enableBoot' || key === 'disableBoot') {
+      const updated = await request<CloudAccount>(`/api/accounts/${account.value.id}/auto-power-on`, {
+        method: 'POST', body: { ...target, enabled: key === 'enableBoot' }
+      })
+      if (detail.value) detail.value.account = updated
+      toast.success(updated.auto_power_on ? '已开启自动开机' : '已关闭自动开机', updated.enabled ? '' : '守护停用期间不会自动开机')
+    } else if (key === 'disable') {
       const updated = await request<CloudAccount>(`/api/accounts/${account.value.id}/enable`, { method: 'POST', body: { enabled: false } })
       if (detail.value) detail.value.account = updated
       toast.success('守护已停用')
     } else {
-      await request<unknown>(`/api/accounts/${account.value.id}/operate`, { method: 'POST', body: { operate: key } })
+      await request<unknown>(`/api/accounts/${account.value.id}/operate`, { method: 'POST', body: { operate: key, target } })
       toast.success('设备操作已执行', operationLabel(key))
       await refreshAll(false)
     }
     pendingConfirm.value = null
   } catch (error: unknown) {
     toast.error('操作未完成', error instanceof Error ? error.message : '请稍后重试')
+    if (key !== 'delete' && key !== 'disable') {
+      pendingConfirm.value = null
+      await load(false)
+    }
   } finally {
     confirmBusy.value = false
   }
@@ -304,7 +442,9 @@ async function enableAccount() {
   try {
     const updated = await request<CloudAccount>(`/api/accounts/${account.value.id}/enable`, { method: 'POST', body: { enabled: true } })
     if (detail.value) detail.value.account = updated
-    toast.success('守护已开启')
+    if (updated.status === 'ticket_pending') toast.info(statusMeta(updated.status).label, exchangeNotice(updated))
+    else if (loginPaused(updated.status)) toast.info(statusMeta(updated.status).label, '完成登录验证后，守护才会继续。')
+    else toast.success('守护已开启')
   } catch (error: unknown) {
     toast.error('启用失败', error instanceof Error ? error.message : '请稍后重试')
   } finally {
@@ -325,8 +465,9 @@ async function runOperation(operation: OperationKey) {
   }
   setBusy(`operate:${operation}`)
   try {
-    await request<unknown>(`/api/accounts/${account.value.id}/operate`, { method: 'POST', body: { operate: operation } })
-    toast.success('设备操作已执行', operationLabel(operation))
+    await request<unknown>(`/api/accounts/${account.value.id}/operate`, { method: 'POST', body: { operate: operation, target: operationTarget(account.value) } })
+    if (operation === 'available') toast.info('已请求开机', '请等待云端确认桌面就绪。')
+    else toast.success('设备操作已执行', operationLabel(operation))
     await refreshAll(false)
   } catch (error: unknown) {
     toast.error(`${operationLabel(operation)}未完成`, error instanceof Error ? error.message : '请稍后重试')
@@ -335,8 +476,19 @@ async function runOperation(operation: OperationKey) {
   }
 }
 
-async function handleVerificationSuccess() {
+async function handleVerificationChange(updated: CloudAccount) {
+  if (detail.value) detail.value.account = updated
   await refreshAll(false)
+}
+
+async function checkVerificationResult() {
+  // A lost response can follow a successful verification. Read status once;
+  // never resend input or report success based on an older login.
+  const before = account.value?.status
+  await load(false)
+  if (runtimeIncomplete.value || (account.value && account.value.status !== before)) {
+    verificationOpen.value = false
+  }
 }
 
 function handleAccountSaved() {
@@ -365,6 +517,10 @@ onBeforeUnmount(() => document.removeEventListener('pointerdown', handleOutside)
 watch(() => route.query.tab, (value) => {
   if (typeof value === 'string' && ['overview', 'session', 'diagnostics'].includes(value)) activeTab.value = value as TabKey
 })
+
+watch([() => protocolState.value?.has_token, activeTab], ([hasToken, tab]) => {
+  if (hasToken && tab === 'overview' && !trustDevices.value && !trustLoading.value) void loadTrustDevices()
+}, { immediate: true })
 
 usePoll(() => {
   if (actionBusy.value || confirmBusy.value || passwordOpen.value || verificationOpen.value) return
@@ -395,12 +551,16 @@ usePoll(() => {
             <div class="detail-meta">
               <span><AppIcon name="pulse" :size="13" />{{ modeLabel(account.mode) }} · {{ account.interval_seconds }} 秒</span>
               <span><AppIcon name="clock" :size="13" />最近运行 {{ relativeTime(account.last_run_at) }}</span>
-              <span :class="{ 'meta-warning': !account.enabled }"><AppIcon name="shield" :size="13" />{{ account.enabled ? '守护已开启' : '守护已停用' }}</span>
+              <span :class="{ 'meta-warning': !account.enabled }"><AppIcon name="shield" :size="13" />{{ !account.enabled ? '守护已停用' : loginPaused(account.status) ? '守护已暂停' : '守护已开启' }}</span>
             </div>
           </div>
         </div>
         <div class="detail-hero__actions">
-          <button class="btn btn--secondary" type="button" :disabled="Boolean(actionBusy) || refreshing" @click="connectNow">
+          <button v-if="runtimeIncomplete" class="btn btn--secondary" type="button" :disabled="refreshing" @click="load(false)">重新读取状态</button>
+          <button v-else-if="loginPaused(account.status)" class="btn btn--accent" type="button" :disabled="Boolean(actionBusy) || refreshing" @click="resumeLogin">
+            <AppIcon name="shield" :size="15" />{{ recommendedVerify === 'password' ? '重新登录' : '完成验证' }}
+          </button>
+          <button v-else class="btn btn--secondary" type="button" :disabled="Boolean(actionBusy) || refreshing" @click="connectNow">
             <span v-if="actionBusy === 'connect-now'" class="spinner spinner--dark" /><AppIcon v-else name="pulse" :size="15" />立即保活
           </button>
           <button class="btn btn--secondary detail-edit" type="button" @click="editOpen = true"><AppIcon name="edit" :size="15" />编辑</button>
@@ -418,7 +578,31 @@ usePoll(() => {
       </section>
 
       <div v-if="errorMessage" class="inline-error" role="status"><AppIcon name="alert" :size="16" /><span>{{ errorMessage }}</span><button type="button" @click="refreshAll(false)">重试</button></div>
-      <div v-if="account.last_error" class="account-error-note" role="status"><AppIcon name="alert" :size="16" /><div><strong>最近一次运行未完成</strong><p>{{ safeText(account.last_error) }}</p></div></div>
+      <div v-if="runtimeIncomplete" class="account-error-note" role="status">
+        <AppIcon name="alert" :size="16" />
+        <div><strong>本地账号数据不完整</strong><p>请先检查运行目录、数据挂载和文件完整性。系统不会据此重建设备或发起登录。</p></div>
+      </div>
+      <div v-else-if="account.status === 'ticket_pending'" class="account-error-note" role="status">
+        <AppIcon name="clock" :size="16" />
+        <div>
+          <strong>待换取访问凭据</strong>
+          <p>{{ exchangeNotice(account) }}</p>
+          <p v-if="protocolState?.ticket_retry_at">最早重试时间：{{ formatDate(protocolState.ticket_retry_at * 1000) }}</p>
+        </div>
+      </div>
+      <div v-else-if="loginPaused(account.status) || account.last_error" class="account-error-note" role="status">
+        <AppIcon name="alert" :size="16" />
+        <div>
+          <strong>{{ loginPaused(account.status) ? '登录待确认，暂时无法查询电源状态' : account.status.startsWith('power') ? statusMeta(account.status).label : '最近一次运行未完成' }}</strong>
+          <p v-if="account.last_error">{{ safeText(account.last_error) }}</p>
+          <p v-if="account.status === 'need_trust'">
+            <template v-if="detail?.last_trust_login_at">上次完成可信验证并取得登录凭据：{{ formatDate(detail.last_trust_login_at) }}。</template>
+            之前通过验证不代表永久免验，再次验证也不一定是更换了设备。
+          </p>
+          <p v-if="loginPaused(account.status) && account.enabled">登录中断不代表已关机。完成登录验证后，守护会自动继续。</p>
+          <p v-if="desktop?.last_close_at">最近一次断开：{{ formatDate(desktop.last_close_at * 1000) }} · {{ closeKind(desktop.last_close_kind) }} · 此前心跳 {{ desktop.last_close_heartbeats }} 次</p>
+        </div>
+      </div>
 
       <nav class="detail-tabs" role="tablist" aria-label="账号详情分区">
         <button v-for="tab in tabs" :key="tab.key" type="button" role="tab" :aria-selected="activeTab === tab.key" :class="{ 'detail-tab--active': activeTab === tab.key }" @click="selectTab(tab.key)">
@@ -430,8 +614,10 @@ usePoll(() => {
         <div class="overview-grid">
           <section class="surface section-card auth-section">
             <header class="section-card__head"><div><p class="eyebrow">AUTHENTICATION</p><h2>登录与验证</h2></div><span class="section-meta">凭据保存：{{ account.has_password ? '已保存' : '未保存' }}</span></header>
-            <p class="section-intro">所有验证都会直接调用真实协议接口。根据账号当前状态选择对应方式，完成后状态会自动刷新。</p>
-            <div class="auth-action-grid">
+            <p class="section-intro">云账号：{{ cloudLoginState(account.status, protocolState) }}。桌面断开不代表登录失效。</p>
+            <p v-if="runtimeIncomplete">请先修复本地数据，再确认账号状态。</p>
+            <p v-else-if="account.status === 'ticket_pending'">请等待换票结果，不需要再次验证。</p>
+            <div v-else class="auth-action-grid">
               <button class="auth-action" :class="{ 'auth-action--recommended': recommendedVerify === 'password' }" type="button" @click="openPasswordLogin">
                 <span class="auth-action__icon"><AppIcon name="key" :size="18" /></span>
                 <span class="auth-action__copy"><strong>密码登录<span v-if="recommendedVerify === 'password'" class="recommend-badge">建议</span></strong><small>{{ account.has_password ? '使用已保存密码，也可临时覆盖' : '输入云端账号密码' }}</small></span>
@@ -442,14 +628,19 @@ usePoll(() => {
                 <span class="auth-action__copy"><strong>短信登录</strong><small>发送登录验证码并建立会话</small></span>
                 <AppIcon name="chevron-right" :size="14" />
               </button>
-              <button class="auth-action" :class="{ 'auth-action--recommended': recommendedVerify === 'trust' }" type="button" @click="openVerification('trust')">
+              <button v-if="account.status === 'need_trust'" class="auth-action auth-action--recommended" type="button" @click="openVerification('trust')">
                 <span class="auth-action__icon"><AppIcon name="shield" :size="18" /></span>
-                <span class="auth-action__copy"><strong>可信设备<span v-if="recommendedVerify === 'trust'" class="recommend-badge">建议</span></strong><small>完成新设备可信认证并换取凭据</small></span>
+                <span class="auth-action__copy"><strong>可信设备<span class="recommend-badge">建议</span></strong><small>完成本次登录的可信设备验证</small></span>
                 <AppIcon name="chevron-right" :size="14" />
               </button>
-              <button class="auth-action" :class="{ 'auth-action--recommended': recommendedVerify === 'two-factor' }" type="button" @click="openVerification('two-factor')">
+              <button v-if="account.status === 'need_sms'" class="auth-action auth-action--recommended" type="button" @click="openVerification('two-factor')">
                 <span class="auth-action__icon"><AppIcon name="lock" :size="18" /></span>
                 <span class="auth-action__copy"><strong>双因子验证<span v-if="recommendedVerify === 'two-factor'" class="recommend-badge">建议</span></strong><small>验证双因子短信并完成登录</small></span>
+                <AppIcon name="chevron-right" :size="14" />
+              </button>
+              <button v-if="protocolState?.has_ticket && !loginPaused(account.status)" class="auth-action" type="button" :disabled="Boolean(actionBusy)" @click="refreshSession">
+                <span class="auth-action__icon"><span v-if="actionBusy === 'refresh-session'" class="spinner spinner--dark" /><AppIcon v-else name="refresh" :size="18" /></span>
+                <span class="auth-action__copy"><strong>刷新访问凭据</strong><small>以现有登录票据换取新访问凭据并上报登录态</small></span>
                 <AppIcon name="chevron-right" :size="14" />
               </button>
             </div>
@@ -465,6 +656,13 @@ usePoll(() => {
               <div><span>桌面标识</span><strong class="mono">{{ hasMachine ? maskIdentifier(account.machine_id) : '—' }}</strong></div>
               <div><span>最近同步</span><strong>{{ relativeTime(account.last_ok_at) }}</strong></div>
             </div>
+            <div v-if="hasMachine && !account.resource_pool_uid" class="boot-policy">
+              <div><strong>自动开机</strong><small>{{ !account.auto_power_on ? '关闭 · 关机后需手动开机' : account.enabled ? '已开启 · 确认关机后尝试一次' : '守护已停用 · 暂不执行' }}</small></div>
+              <button type="button" class="btn btn--secondary btn--sm" :disabled="Boolean(actionBusy) || confirmBusy"
+                @click="askConfirmation(account.auto_power_on ? 'disableBoot' : 'enableBoot')">
+                {{ account.auto_power_on ? '关闭自动开机' : '开启自动开机' }}
+              </button>
+            </div>
             <button class="btn btn--secondary target-button" type="button" :disabled="machineLoading || Boolean(actionBusy)" @click="discoverMachines">
               <span v-if="machineLoading" class="spinner spinner--dark" /><AppIcon v-else name="search" :size="15" />{{ hasMachine ? '重新发现并更换' : '发现云桌面' }}
             </button>
@@ -474,7 +672,7 @@ usePoll(() => {
         <section class="surface section-card operations-section">
           <header class="section-card__head"><div><p class="eyebrow">DEVICE OPERATIONS</p><h2>设备操作</h2></div><span class="section-meta">{{ hasMachine ? '真实下发到当前云桌面' : '选择云桌面后可用' }}</span></header>
           <div class="operation-grid">
-            <button v-for="operation in operations" :key="operation.key" class="operation-button" :class="{ 'operation-button--danger': operation.danger }" type="button" :disabled="!hasMachine || Boolean(actionBusy)" @click="runOperation(operation.key)">
+            <button v-for="operation in operations" :key="operation.key" class="operation-button" :class="{ 'operation-button--danger': operation.danger }" type="button" :disabled="!hasMachine || loginPaused(account.status) || account.status === 'ticket_pending' || (operation.key === 'available' && account.status === 'power_starting') || Boolean(actionBusy)" @click="runOperation(operation.key)">
               <span class="operation-button__icon"><span v-if="actionBusy === `operate:${operation.key}`" class="spinner" /><AppIcon v-else :name="operation.icon" :size="17" /></span>
               <span><strong>{{ operation.label }}</strong><small>{{ operation.description }}</small></span>
             </button>
@@ -507,10 +705,59 @@ usePoll(() => {
             <div v-else class="mini-empty"><AppIcon name="activity" :size="19" /><span>{{ logsError || '该账号还没有运行记录。' }}</span></div>
           </section>
         </div>
+        <div class="overview-grid overview-grid--bottom">
+          <section class="surface section-card">
+            <header class="section-card__head"><div><p class="eyebrow">TOKEN SHAPE</p><h2>访问凭据内容</h2></div><span class="section-meta">仅展示非密摘要</span></header>
+            <dl class="telemetry-list">
+              <div><dt>凭据方案</dt><dd class="mono">{{ protocolState?.token_scheme || (protocolState?.has_token ? 'opaque' : '未返回') }}</dd></div>
+              <div><dt>签发主体 UID</dt><dd class="mono">{{ protocolState?.token_uid || '未返回' }}</dd></div>
+              <div><dt>凭据指纹</dt><dd class="mono">{{ protocolState?.token_fingerprint || '未返回' }}</dd></div>
+              <div><dt>票据指纹</dt><dd class="mono">{{ protocolState?.ticket_fingerprint || '未返回' }}</dd></div>
+              <div><dt>签发时间</dt><dd>{{ protocolState?.token_issued_at ? formatDate(protocolState.token_issued_at * 1000) : '未返回' }}</dd></div>
+              <div v-if="tokenClaims.iss"><dt>JWT iss</dt><dd class="mono">{{ claimValue(tokenClaims.iss) }}</dd></div>
+              <div v-if="tokenClaims.uid || tokenClaims.userId"><dt>JWT 用户</dt><dd class="mono">{{ claimValue(tokenClaims.uid || tokenClaims.userId) }}</dd></div>
+              <div v-if="tokenClaims.iat"><dt>JWT iat</dt><dd>{{ claimValue(tokenClaims.iat) }}</dd></div>
+              <div v-if="tokenClaims.exp"><dt>JWT exp</dt><dd>{{ claimValue(tokenClaims.exp) }}</dd></div>
+              <div v-if="tokenClaims.lifetime_sec"><dt>JWT 有效期</dt><dd>{{ claimSeconds(tokenClaims.lifetime_sec) }}</dd></div>
+              <div v-if="ticketClaims.exp"><dt>票据 exp</dt><dd>{{ claimValue(ticketClaims.exp) }}</dd></div>
+              <div v-if="ticketClaims.lifetime_sec"><dt>票据有效期</dt><dd>{{ claimSeconds(ticketClaims.lifetime_sec) }}</dd></div>
+              <div v-if="authMetaEntries.length"><dt>登录返回字段</dt><dd>{{ authMetaEntries.map(([key, value]) => key + ': ' + claimValue(value)).join(' · ') }}</dd></div>
+            </dl>
+          </section>
+
+          <section class="surface section-card">
+            <header class="section-card__head">
+              <div><p class="eyebrow">TRUSTED DEVICES</p><h2>可信设备</h2></div>
+              <button v-if="protocolState?.has_token" class="text-button" type="button" :disabled="trustLoading" @click="loadTrustDevices">{{ trustLoading ? '读取中' : '刷新列表' }}</button>
+            </header>
+            <dl class="telemetry-list">
+              <div><dt>当前设备已绑定</dt><dd>{{ protocolState?.trust_current_device_seen || protocolState?.device_trusted ? '是' : '未确认' }}</dd></div>
+              <div><dt>可信设备数</dt><dd>{{ protocolState?.trust_device_count ?? trustDevices?.device_count ?? 0 }}</dd></div>
+              <div v-if="protocolState?.trust_checked_at"><dt>最近核对</dt><dd>{{ formatDate(protocolState.trust_checked_at * 1000) }}</dd></div>
+              <div v-if="protocolState?.trust_last_error"><dt>最近错误</dt><dd>{{ safeText(protocolState.trust_last_error) }}</dd></div>
+              <div v-if="protocolState?.ticket_invalid_at"><dt>票据失效事件</dt><dd>{{ formatDate(protocolState.ticket_invalid_at * 1000) }}</dd></div>
+              <div v-if="protocolState?.ticket_recovery_count"><dt>票据恢复次数</dt><dd>{{ protocolState.ticket_recovery_count }}</dd></div>
+            </dl>
+            <div v-if="!protocolState?.has_token" class="mini-empty"><AppIcon name="shield" :size="19" /><span>登录后可读取云端可信设备列表。</span></div>
+            <div v-else-if="trustError" class="inline-error"><AppIcon name="alert" :size="16" /><span>{{ trustError }}</span></div>
+            <div v-else-if="trustRows.length" class="mini-log-list">
+              <div v-for="device in trustRows" :key="device.device_uid || device.device_name" class="mini-log">
+                <span class="mini-log__status" :class="{ 'mini-log__status--failed': !device.is_current_device }"><AppIcon :name="device.is_current_device ? 'check' : 'shield'" :size="12" /></span>
+                <span class="mini-log__copy">
+                  <strong>{{ safeDisplay(device.device_name) || '未命名设备' }}<span v-if="device.is_current_device" class="recommend-badge">当前设备</span></strong>
+                  <small>{{ [device.device_type_translate || device.device_type, device.device_system, device.device_model, device.client_version].filter(Boolean).join(' · ') }}</small>
+                  <small v-if="device.recent_login_time">最近登录：{{ formatDate(Number(device.recent_login_time) > 1e12 ? Number(device.recent_login_time) : Number(device.recent_login_time) * 1000) }}</small>
+                </span>
+                <button class="text-button" type="button" :disabled="Boolean(trustRemoving) || device.is_current_device" @click="removeTrustDevice(device)">{{ trustRemoving === device.device_uid ? '移除中' : '移除' }}</button>
+              </div>
+            </div>
+            <div v-else class="mini-empty"><AppIcon name="shield" :size="19" /><span>{{ trustLoading ? '正在读取可信设备…' : '云端暂未返回可信设备列表。' }}</span></div>
+          </section>
+        </div>
       </div>
 
       <div v-else-if="activeTab === 'session'" class="tab-panel">
-        <section class="session-hero" :class="{ 'session-hero--offline': !desktop?.connected && !desktop?.auth_complete }">
+        <section class="session-hero" :class="{ 'session-hero--offline': !desktop?.connected || !(desktop?.auth_complete || desktop?.main_linked) }">
           <div class="session-hero__main">
             <span class="session-pulse"><i /></span>
             <div><p class="eyebrow">DESKTOP SESSION</p><h2>{{ desktopStage(desktop) }}</h2><p>{{ desktop?.auth_stage ? `当前认证阶段：${desktop.auth_stage}` : '会话运行数据来自协议运行时的真实状态。' }}</p></div>
@@ -582,8 +829,13 @@ usePoll(() => {
           <section class="surface section-card">
             <header class="section-card__head"><div><p class="eyebrow">AUTH STATE</p><h2>认证状态</h2></div><StatusBadge :status="account.status" /></header>
             <dl class="telemetry-list">
+              <div><dt>云账号登录</dt><dd>{{ cloudLoginState(account.status, protocolState) }}</dd></div>
+              <div v-if="protocolState?.has_token && protocolState.token_age_sec != null"><dt>取得凭据至今</dt><dd>{{ Math.floor(protocolState.token_age_sec / 60) }} 分钟</dd></div>
+              <div v-if="protocolState?.has_ticket && protocolState.ticket_age_sec != null"><dt>取得票据至今</dt><dd>{{ Math.floor(protocolState.ticket_age_sec / 60) }} 分钟</dd></div>
               <div><dt>访问凭据</dt><dd>{{ protocolState?.has_token ? '已获取' : '未获取' }}</dd></div>
-              <div><dt>访问票据</dt><dd>{{ protocolState?.has_ticket ? '已获取' : '未获取' }}</dd></div>
+              <div><dt>登录票据</dt><dd>{{ protocolState?.has_ticket ? '已获取' : '未获取' }}</dd></div>
+              <div v-if="rotationLabel"><dt>最近一次换票</dt><dd>{{ rotationLabel }}</dd></div>
+              <div v-if="protocolState?.proactive_refresh_at"><dt>下次主动刷新</dt><dd>{{ formatDate(protocolState.proactive_refresh_at * 1000) }}</dd></div>
               <div><dt>绑定手机</dt><dd>{{ protocolState?.mobile ? maskPhone(protocolState.mobile) : '未返回' }}</dd></div>
               <div><dt>最近连接</dt><dd>{{ account.connect_id ? maskIdentifier(account.connect_id) : '尚无连接' }}</dd></div>
               <div><dt>协议返回</dt><dd>{{ protocol?.ok ? '状态正常' : (safeText(protocol?.message) || '暂无协议响应') }}</dd></div>
@@ -660,7 +912,8 @@ usePoll(() => {
       :mode="verificationMode"
       :bound-mobile="protocolState?.mobile"
       @close="verificationOpen = false"
-      @success="handleVerificationSuccess"
+      @changed="handleVerificationChange"
+      @unconfirmed="checkVerificationResult"
     />
 
     <MachinePickerModal
@@ -682,7 +935,7 @@ usePoll(() => {
       :message="pendingConfirm?.message || ''"
       :confirm-label="pendingConfirm?.label || '确认'"
       :busy="confirmBusy"
-      :tone="pendingConfirm?.key === 'disable' ? 'primary' : 'danger'"
+      :tone="['disable', 'enableBoot', 'disableBoot'].includes(pendingConfirm?.key || '') ? 'primary' : 'danger'"
       @close="!confirmBusy && (pendingConfirm = null)"
       @confirm="executeConfirmed"
     />
@@ -761,6 +1014,8 @@ usePoll(() => {
 .target-details div:nth-child(2) { padding-left: 13px; }
 .target-details span { color: var(--muted); font-size: 8.5px; }
 .target-details strong { font-size: 9.5px; font-weight: 620; }
+.boot-policy { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 10px; margin: 15px 20px 0; font-size: 12px; }
+.boot-policy small { display: block; color: var(--muted); margin-top: 4px; line-height: 1.5; }
 .target-button { width: calc(100% - 40px); margin: 15px 20px 20px; }
 .operation-grid { display: grid; grid-template-columns: repeat(4, 1fr); gap: 1px; background: var(--line); }
 .operation-button { display: flex; align-items: flex-start; gap: 10px; min-height: 73px; padding: 15px 16px; border: 0; background: var(--surface); color: var(--ink); text-align: left; transition: background .15s ease; }

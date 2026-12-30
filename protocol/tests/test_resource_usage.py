@@ -23,6 +23,7 @@ from ydcloudpc.desktop_session import DesktopSession
 from ydcloudpc.models import AccountConfig, DeviceProfile, SessionState
 from ydcloudpc.real_transport import CemHttpTransport, RealResponse
 from ydcloudpc.scheduler import CloudPcRunner
+from ydcloudpc.service import VERIFY_ACCESS_TICKET_PATH
 
 
 class WorkerTests(unittest.TestCase):
@@ -77,13 +78,106 @@ class WorkerTests(unittest.TestCase):
                 self.run_request("keepalive-tick", settings=settings)
             self.assertEqual(close.call_count, 2)
 
+    def test_manual_operation_uses_the_latest_binding_not_a_stale_pool(self):
+        self.account.machine_id = "previous"
+        self.account.instance_id = "old-instance"
+        self.account.resource_pool_uid = "old-pool"
+        self.store.save_account(self.account)
+        self.store.save_state("sample", SessionState(access_token="sample"))
+        settings = {"machine_id": "chosen", "instance_id": "new", "machine_name": "desktop",
+                    "resource_pool_uid": None, "mode": "periodic", "interval_seconds": 30}
+        with patch("requests.Session.close", autospec=True) as close, patch.object(
+            CemHttpTransport, "post", return_value=Mock(response={"code": 200})
+        ) as post:
+            with self.assertRaisesRegex(ValueError, "missing operation binding"):
+                self.run_request("operate", operate="available")
+            self.assertFalse(self.run_request("operate", operate="available", settings={**settings, "machine_id": None})["ok"])
+            self.assertTrue(self.run_request("operate", operate="available", settings=settings)["ok"])
+            post.assert_called_once()
+            payload = post.call_args.args[1]
+            self.assertEqual(payload["machineId"], "chosen")
+            self.assertNotIn("resourcePoolUid", payload)
+            self.assertEqual(close.call_count, 2)
+            self.assertEqual(self.store.load_state("sample").power_target, "chosen")
+
+        args = bridge.argparse.Namespace(runtime=self.runtime, account_id="sample", machine_id="new",
+                                         machine_name="", instance_id="", resource_pool_uid="")
+        with redirect_stdout(io.StringIO()):
+            bridge.cmd_select_machine(args)
+        cfg = self.store.load_account("sample")
+        self.assertEqual((cfg.machine_id, cfg.instance_id, cfg.resource_pool_uid), ("new", None, None))
+
+    def test_worker_recovery_reloads_state_never_retries_sms_or_retains_user_input(self):
+        self.store.save_state("sample", SessionState(auth_required=True, password_recovery_allowed=True))
+        with patch("requests.Session.close", autospec=True) as close, patch.object(
+            CemHttpTransport, "post", return_value=Mock(response={"errorCode": "30002009"})
+        ) as post:
+            first = self.run_request("recover-login", password="sample-entry")
+            self.assertFalse(first["ok"])
+            self.assertTrue(first["data"]["need_trust"])
+            self.assertNotIn("sample-entry", str(first))
+            self.assertFalse(self.run_request("recover-login", password="sample-entry")["ok"])
+            self.assertEqual(post.call_count, 1)
+            self.assertEqual(close.call_count, 2)
+        self.assertTrue(self.run_request("status")["data"]["state"]["auth_required"])
+
     def test_worker_error_closes_transport(self):
-        with patch("requests.Session.close", autospec=True) as close, self.assertRaises(FileNotFoundError):
-            self.run_request("keepalive-tick", account_id="missing")
+        with patch("requests.Session.close", autospec=True) as close, patch.object(
+            bridge, "public_desktop_status", side_effect=RuntimeError("fixture")
+        ), self.assertRaises(RuntimeError):
+            self.run_request("keepalive-tick")
         close.assert_called_once()
+
+    def test_partial_runtime_does_not_regenerate_or_start_transport_even_after_restart(self):
+        self._registered()
+        for folder in ("accounts", "devices", "state"):
+            target = self.runtime / folder / "sample.json"
+            original = target.read_bytes()
+            for damaged in (None, b"{}", b"{", b'[]'):
+                with self.subTest(folder=folder, damaged=damaged):
+                    if damaged is None:
+                        target.unlink()
+                    else:
+                        target.write_bytes(damaged)
+                    before = {p: p.read_bytes() for p in self.runtime.rglob("*.json")}
+                    with patch.object(bridge, "CemHttpTransport") as transport, patch.object(
+                        DeviceProfile, "stable_for_account", side_effect=AssertionError("new profile")
+                    ):
+                        for cmd in ("status", "keepalive-tick", "recover-login", "keepalive-tick"):
+                            result = self.run_request(cmd)
+                            self.assertFalse(result["ok"])
+                            self.assertEqual(result["data"]["auth_reason"], "runtime_incomplete")
+                            self.assertFalse(result["data"]["password_recovery"])
+                            self.assertNotIn(str(self.runtime), str(result))
+                        transport.assert_not_called()
+                        with self.assertRaises(bridge.IncompleteRuntime):
+                            bridge.cmd_init_account(bridge.argparse.Namespace(runtime=self.runtime, account_id="sample"))
+                    self.assertEqual(before, {p: p.read_bytes() for p in self.runtime.rglob("*.json")})
+                    target.write_bytes(original)
+            self.assertTrue(self.run_request("status")["data"]["state"]["has_token"])
+
+    def test_tick_does_not_rewrite_the_saved_profile_or_drop_unknown_fields(self):
+        profile = self.runtime / "devices" / "sample.json"
+        obj = json.loads(profile.read_text())
+        obj["future_schema_field"] = "preserve this on downgrade"
+        profile.write_text(json.dumps(obj))
+        before = profile.read_bytes()
+        with patch.object(ConfigStore, "save_device", side_effect=AssertionError("device write")):
+            self.run_request("keepalive-tick")
+            self.run_request("status")
+        self.assertEqual(before, profile.read_bytes())
+
+    def test_damaged_runtime_does_not_block_local_holder_shutdown(self):
+        (self.runtime / "devices" / "sample.json").unlink()
+        args = bridge.argparse.Namespace(runtime=self.runtime, account_id="sample")
+        for command in (bridge.cmd_stop_session, bridge.cmd_logout):
+            with patch.object(bridge, "stop_desktop_session") as stop, self.assertRaises(bridge.IncompleteRuntime):
+                command(args)
+            stop.assert_called_once_with("sample")
 
     def _registered(self):
         self.account.mode = "persistent"
+        self.account.machine_id = "machine"
         self.store.save_account(self.account)
         self.store.save_state("sample", SessionState(
             access_token="sample", last_connect_id="confirmed", client_connect_id="local"
@@ -144,6 +238,8 @@ class WorkerTests(unittest.TestCase):
         self.assertEqual(state.desktop_fail_streak, 1)
         self.assertEqual(state.last_connect_id, "confirmed")
         with patch.object(bridge, "public_desktop_status", return_value=dead), patch.object(
+            bridge.CloudPcProtocolClient, "get_device_info", return_value={"code": 200, "body": {"machineId": "machine"}}
+        ), patch.object(
             bridge, "_release_control_session", return_value=({"code": 200}, 200)
         ) as release, patch.object(CloudPcRunner, "connect_once", side_effect=TimeoutError) as connect:
             deferred = self.run_request("keepalive-tick")
@@ -199,6 +295,34 @@ class WorkerTests(unittest.TestCase):
         response.response = {"errorCode": "500"}
         transport._write_log(response)
         self.assertEqual(len(list(logs.iterdir())), 1)
+
+    def test_rare_disconnect_logout_and_ticket_refusal_keep_only_safe_evidence(self):
+        logs = self.root / "logs"
+        tr = CemHttpTransport(bridge.load_env(self.secrets), log_dir=logs)
+        self.addCleanup(tr.session.close)
+        for login in ("0", "1"):
+            req = {"loginStatus": login, "connectList": [bridge.connect_item("private", False)]}
+            tr._write_log(RealResponse(bridge.UPDATE_SESSION_STATUS_PATH, "", 200, req,
+                                        {"code": 200, "message": "private"}, {}))
+        tr._write_log(RealResponse(VERIFY_ACCESS_TICKET_PATH, "", 200, {"accessTicket": "private"},
+                                    {"errorCode": 401, "message": "ticket失效 private"}, {}))
+        rows = [json.loads(p.read_text()) for p in logs.glob("*.json")]
+        self.assertEqual({r.get("event") for r in rows}, {"disconnect", "logout", None})
+        by_event = {r.get("event"): r for r in rows}
+        self.assertIn("disconnect", by_event)
+        self.assertIn("logout", by_event)
+        self.assertIn("ticket_invalid", {r.get("authReason") for r in rows})
+        self.assertNotIn("private", str(rows))
+
+    def test_negative_issuance_ack_does_not_log_success_or_credentials(self):
+        logs = self.root / "logs"
+        tr = CemHttpTransport(bridge.load_env(self.secrets), log_dir=logs)
+        self.addCleanup(tr.session.close)
+        tr._write_log(RealResponse(VERIFY_ACCESS_TICKET_PATH, "", 200, {"accessTicket": "private"},
+            {"code": 200, "body": {"accessToken": "private", "accessTicket": "private", "success": False}}, {}))
+        record = json.loads(next(logs.glob("*.json")).read_text())
+        self.assertIs(record["ok"], False)
+        self.assertNotIn("private", str(record))
 
     def test_unchanged_config_retains_private_permissions(self):
         path = self.store.accounts_dir / "sample.json"

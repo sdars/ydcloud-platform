@@ -8,6 +8,9 @@ as a local TLS bug causes pointless retries and CEM session churn.
 
 from __future__ import annotations
 
+from ipaddress import ip_address
+from pathlib import Path
+import sys
 from typing import Any, Mapping
 
 
@@ -27,6 +30,50 @@ _UPSTREAM_TLS_KINDS = frozenset(
         "tls_error_before_server_hello",
     }
 )
+
+
+def local_gateway_listening(host: str, port: str, *, proc_net: Path = Path("/proc/net")) -> bool | None:
+    """Passive check for an explicit loopback override in this network namespace.
+
+    Only a definite absence may suppress a reconnect. Never resolve hostnames,
+    open probe sockets or mistake an unreadable table for an outage.
+    """
+    try:
+        literal = host.strip().strip("[]")
+        localhost = literal.removesuffix(".").lower() == "localhost"
+        targets = (ip_address("127.0.0.1"), ip_address("::1")) if localhost else (ip_address(literal),)
+        number = int(port)
+        if not targets[0].is_loopback or not 1 <= number <= 65535:
+            return None
+        for name in (("tcp", "tcp6") if targets[0].version == 4 else ("tcp6",)):
+            with (proc_net / name).open(encoding="ascii") as table:
+                if "local_address" not in next(table, ""):
+                    return None
+                for row in table:
+                    fields = row.split(None, 4)
+                    if len(fields) < 4:
+                        return None
+                    if fields[3] != "0A":  # TCP_LISTEN
+                        continue
+                    address, raw_port = fields[1].split(":")
+                    if len(address) != (8 if name == "tcp" else 32):
+                        return None
+                    if int(raw_port, 16) != number:
+                        continue
+                    # Linux prints each 32-bit word in host byte order.
+                    packed = b"".join(int(address[i:i + 8], 16).to_bytes(4, sys.byteorder)
+                                      for i in range(0, len(address), 8))
+                    bound = ip_address(packed)
+                    if bound in targets or (bound.is_unspecified and (localhost or bound.version == targets[0].version)):
+                        return True
+                    if bound.version == 6 and targets[0].version == 4:
+                        if bound.ipv4_mapped in targets:
+                            return True
+                        if bound.is_unspecified:
+                            return None  # /proc does not expose IPV6_V6ONLY
+        return False
+    except (OSError, ValueError, OverflowError):
+        return None
 
 
 def _as_int(value: Any, default: int = 0) -> int:
@@ -55,11 +102,10 @@ def classify_desktop_failure(status: Mapping[str, Any] | None, message: str = ""
         for value in (st.get("close_reason"), st.get("last_error"), message)
     ).lower()
 
-    # A decrypted TLS stream that suddenly fails AES-GCM authentication is a
-    # protocol/key-epoch fault, not a normal network drop.  Reconnect storms
-    # make the guest/CAG reject or corrupt subsequent sessions, so back this
-    # class off for longer and let the persisted bridge deadline own retries.
-    if "tls record stream desynchronized" in failure_text:
+    # Record framing and integrity failures are distinct from a normal drop.
+    # The first observed framing error takes priority over any later error.
+    # Use the longer, persisted recovery deadline to avoid reconnect storms.
+    if st.get("tls_stream_desync") or "tls record stream desynchronized" in failure_text:
         return TLS_STREAM_DESYNC
     if "tls record authentication failed" in failure_text:
         return TLS_RECORD_AUTH_FAILED

@@ -22,6 +22,20 @@ function safeRedirect(value: unknown): string {
   return path.startsWith('/') && !path.startsWith('//') && path !== '/login' && path !== '/register' ? path : '/'
 }
 
+async function retrySession() {
+  if (busy.value || !auth.bootstrapError.value) return
+  busy.value = true
+  try {
+    await auth.ensureUser(true)
+    if (auth.user.value) await router.replace(safeRedirect(route.query.redirect))
+  } finally {
+    busy.value = false
+  }
+}
+
+onMounted(() => window.addEventListener('online', retrySession))
+onBeforeUnmount(() => window.removeEventListener('online', retrySession))
+
 async function submit() {
   if (busy.value) return
   errorMessage.value = ''
@@ -50,7 +64,8 @@ async function submit() {
 
     <div v-if="auth.bootstrapError.value" class="form-notice" role="status">
       <AppIcon name="alert" :size="16" />
-      <span>当前会话状态暂时无法确认：{{ auth.bootstrapError.value }}。你仍可尝试重新登录。</span>
+      <span>暂时无法确认会话：{{ auth.bootstrapError.value }}。可先重试，无需重新输入密码。</span>
+      <button type="button" :disabled="busy" @click="retrySession">重试</button>
     </div>
 
     <form class="auth-form" novalidate @submit.prevent="submit">
@@ -67,7 +82,7 @@ async function submit() {
       </div>
       <label class="remember-row">
         <input v-model="form.remember" class="checkbox" type="checkbox" name="remember">
-        <span>在此设备保持登录 30 天</span>
+        <span>保持登录（活跃时续期 30 天，最长 90 天）</span>
       </label>
 
       <div v-if="errorMessage" class="form-error" role="alert"><AppIcon name="alert" :size="16" /><span>{{ errorMessage }}</span></div>

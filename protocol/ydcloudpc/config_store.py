@@ -9,15 +9,19 @@ from typing import Any
 from .models import AccountConfig, DeviceProfile, SessionState
 
 
+class IncompleteRuntime(RuntimeError):
+    """An existing account must never be silently initialized from defaults."""
+
+
 class ConfigStore:
-    def __init__(self, root: str | Path, *, readonly: bool = False):
+    def __init__(self, root: str | Path, *, readonly: bool = False, create: bool = True):
         self.root = Path(root)
         self.accounts_dir = self.root / "accounts"
         self.devices_dir = self.root / "devices"
         self.state_dir = self.root / "state"
         self.secrets_dir = self.root / "secrets"
         self.readonly = readonly
-        if readonly:
+        if readonly or not create:
             return
         for d in (self.accounts_dir, self.devices_dir, self.state_dir, self.secrets_dir):
             if not d.is_dir():
@@ -57,6 +61,30 @@ class ConfigStore:
 
     def load_account(self, account_id: str) -> AccountConfig:
         return AccountConfig(**json.loads(self._json_path(self.accounts_dir, account_id).read_text(encoding="utf-8")))
+
+    def assert_new_runtime(self, account_id: str) -> None:
+        for folder in (self.accounts_dir, self.devices_dir, self.state_dir):
+            if self._json_path(folder, account_id).exists():
+                raise IncompleteRuntime("账号已有本地数据，拒绝重复初始化")
+
+    def load_runtime(self, account_id: str) -> tuple[AccountConfig, DeviceProfile, SessionState]:
+        # The platform creates all three files together. A partial restore is
+        # not a first login. Do not use the standalone CLI's lazy defaults:
+        # those can fabricate a new profile or reset a persisted login gate.
+        try:
+            account = self.load_account(account_id)
+            device = json.loads(self._json_path(self.devices_dir, account_id).read_text(encoding="utf-8"))
+            state = json.loads(self._json_path(self.state_dir, account_id).read_text(encoding="utf-8"))
+            if account.account_id != account_id or not isinstance(device, dict) or not isinstance(state, dict):
+                raise ValueError
+            for value in (device.get("device_uid"), state.get("client_login_uid")):
+                if not isinstance(value, str) or not value.strip():
+                    raise ValueError
+            if "access_token" not in state or "access_ticket" not in state:
+                raise ValueError
+            return account, DeviceProfile.from_json(device), SessionState.from_json(state)
+        except (OSError, TypeError, ValueError):
+            raise IncompleteRuntime("本地账号、设备或登录状态文件缺失或无效，请检查数据挂载和完整性") from None
 
     def save_device(self, account_id: str, device: DeviceProfile) -> None:
         p = self._json_path(self.devices_dir, account_id)

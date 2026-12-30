@@ -7,9 +7,9 @@ const props = withDefaults(defineProps<{
   mode: 'sms' | 'trust' | 'two-factor'
   boundMobile?: string | null
 }>(), { boundMobile: '' })
-const emit = defineEmits<{ close: []; success: [message: string] }>()
+const emit = defineEmits<{ close: []; changed: [account: CloudAccount]; unconfirmed: [] }>()
 const { request } = useApi()
-const { maskPhone, maskIdentity } = useFormatters()
+const { maskPhone, maskIdentity, statusMeta, exchangeNotice, safeText } = useFormatters()
 const toast = useToast()
 
 const code = ref('')
@@ -26,7 +26,7 @@ let countdownTimer: ReturnType<typeof setInterval> | null = null
 const modeMeta = computed(() => {
   if (props.mode === 'trust') return {
     title: '可信设备验证', eyebrow: 'TRUSTED DEVICE', codeType: 'trust', endpoint: 'trust-device',
-    button: '确认可信设备', description: '输入发送到绑定手机号的验证码，完成可信设备校验。成功后会自动换取访问凭据并同步云桌面。'
+    button: '完成本次验证', description: '请填写绑定手机收到的验证码。验证成功后还需取得登录凭据，不代表以后登录都能免验证。'
   }
   if (props.mode === 'two-factor') return {
     title: '双因子验证', eyebrow: 'TWO-FACTOR AUTH', codeType: 'twoFactorAuth', endpoint: 'two-factor',
@@ -55,24 +55,26 @@ function startCountdown() {
 }
 
 async function sendCode() {
-  if (sending.value || countdown.value > 0) return
+  if (sending.value || verifying.value || countdown.value > 0) return
   errorMessage.value = ''
   sending.value = true
   try {
     const body: Record<string, string> = { code_type: modeMeta.value.codeType }
+    if (props.mode !== 'sms') body.challenge_at = props.account.updated_at
     if (mobile.value.trim()) body.mobile = mobile.value.trim()
     await request<unknown>(`/api/accounts/${props.account.id}/send-sms`, { method: 'POST', body })
     toast.success('验证码已发送', `请检查 ${mobile.value.trim() ? maskPhone(mobile.value.trim()) : mobileLabel.value} 的短信`)
     startCountdown()
   } catch (error: unknown) {
     errorMessage.value = error instanceof Error ? error.message : '验证码发送失败'
+    if ((error as { status?: number })?.status === 409) emit('unconfirmed')
   } finally {
     sending.value = false
   }
 }
 
 async function verify() {
-  if (verifying.value) return
+  if (verifying.value || sending.value) return
   errorMessage.value = ''
   if (!code.value.trim()) { errorMessage.value = '请输入验证码'; return }
   if (props.mode === 'two-factor' && !props.account.has_password && !password.value) {
@@ -82,29 +84,34 @@ async function verify() {
   verifying.value = true
   try {
     const body: Record<string, string> = { code: code.value.trim() }
+    if (props.mode !== 'sms') body.challenge_at = props.account.updated_at
     if (mobile.value.trim()) body.mobile = mobile.value.trim()
     if (props.mode === 'two-factor' && password.value) body.password = password.value
-    await request<unknown>(`/api/accounts/${props.account.id}/${modeMeta.value.endpoint}`, { method: 'POST', body })
-    toast.success('验证已完成', '账号状态已同步')
-    emit('success', modeMeta.value.button)
+    const updated = await request<CloudAccount>(`/api/accounts/${props.account.id}/${modeMeta.value.endpoint}`, { method: 'POST', body })
+    if (updated.status === 'ticket_pending') toast.info(statusMeta(updated.status).label, exchangeNotice(updated))
+    else if (['logged_in', 'ready'].includes(updated.status)) toast.success('验证已完成', '账号状态已同步')
+    else toast.info(statusMeta(updated.status).label, safeText(updated.last_error))
+    emit('changed', updated)
     emit('close')
   } catch (error: unknown) {
-    errorMessage.value = error instanceof Error ? error.message : '验证未完成，请稍后重试'
+    errorMessage.value = error instanceof Error ? error.message : '验证结果待确认'
+    code.value = ''
+    emit('unconfirmed')
   } finally {
     verifying.value = false
   }
 }
 
 watch(() => props.open, (open) => {
+  clearCountdown()
+  code.value = ''
+  mobile.value = ''
+  password.value = ''
   if (open) {
-    code.value = ''
-    mobile.value = ''
-    password.value = ''
     showAdvanced.value = false
     showPassword.value = false
     errorMessage.value = ''
     countdown.value = 0
-    clearCountdown()
   }
 })
 
@@ -130,7 +137,7 @@ onBeforeUnmount(clearCountdown)
         <label for="verification-code">短信验证码</label>
         <div class="code-row">
           <input id="verification-code" v-model="code" class="input code-input" name="verification_code" inputmode="numeric" maxlength="10" autocomplete="one-time-code" placeholder="输入验证码" data-autofocus>
-          <button class="btn btn--secondary code-send" type="button" :disabled="sending || countdown > 0" @click="sendCode">
+          <button class="btn btn--secondary code-send" type="button" :disabled="sending || verifying || countdown > 0" @click="sendCode">
             <span v-if="sending" class="spinner spinner--dark" />{{ sending ? '发送中…' : countdown > 0 ? `${countdown} 秒后重发` : '发送验证码' }}
           </button>
         </div>

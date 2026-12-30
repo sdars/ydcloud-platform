@@ -4,14 +4,16 @@
 
 - Cargo 版本 `MAJOR.MINOR.PATCH` 对应 GitHub 标签 `vMAJOR.MINOR.PATCH`。
 - Docker Hub 固定使用私有仓库 `docker.io/sdars666/aurora-vault`。
-- 标签由原镜像名和原标签组成。本次使用 `ydcloud-platform-1.0.2` 和
+- 标签由原镜像名和原标签组成。本次使用 `ydcloud-platform-1.0.11` 和
   `ydcloud-platform-latest`，两者指向同一镜像摘要。
 
 ## 在专用编译机构建
 
 部署机通过已有 SSH 身份连接编译机，主机密钥应已核对。设置 `YD_BUILD_HOST`
 后运行 `scripts/remote-build.sh`。脚本通过 Git 文件清单同步构建输入，
-新增源码应先加入 Git 文件清单。数据库、真实配置和日志留在部署机。
+新增源码应先加入 Git 文件清单。数据库、真实配置、运行库和日志留在部署机。
+编译机需预置 `ydcloud-platform:buildmachine`。构建从该镜像的停止容器中只取编解码依赖，
+逐文件核对 Git 索引中的对象 ID；缺失或不匹配会中止，不回退到上传本地运行库。
 
 每次构建使用独立临时目录和 Buildx 构建器。镜像构建会执行 Rust 测试、
 前端类型检查与静态生成、协议回归测试。脚本在禁用外部网络的临时容器中

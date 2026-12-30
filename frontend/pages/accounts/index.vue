@@ -9,7 +9,7 @@ const router = useRouter()
 const { request } = useApi()
 const auth = useAuth()
 const toast = useToast()
-const { relativeTime, maskIdentity, statusMeta, modeLabel, accountAttention, accountOnline, safeText, safeDisplay } = useFormatters()
+const { relativeTime, maskIdentity, statusMeta, modeLabel, accountAttention, accountOnline, loginPaused, exchangeNotice, safeText, safeDisplay } = useFormatters()
 
 type FilterKey = 'all' | 'online' | 'attention' | 'disabled'
 
@@ -83,6 +83,10 @@ function tenantName(account: CloudAccount) {
   return safeDisplay(tenantMap.value.get(account.tenant_id)?.display_name || '未知租户')
 }
 
+function accountNote(account: CloudAccount) {
+  return account.status === 'ticket_pending' ? exchangeNotice(account) : safeText(account.last_error)
+}
+
 async function load(initial = false) {
   if (initial) loading.value = true
   else refreshing.value = true
@@ -109,9 +113,14 @@ async function connectNow(account: CloudAccount) {
   try {
     const updated = await request<CloudAccount>(`/api/accounts/${account.id}/connect-now`, { method: 'POST' })
     accounts.value = accounts.value.map((item) => item.id === updated.id ? updated : item)
-    toast.success('保活已执行', `${safeDisplay(account.label)} 的运行状态已更新`)
+    if (updated.status === 'ticket_pending') toast.info(statusMeta(updated.status).label, exchangeNotice(updated))
+    else if (updated.status === 'power_starting') toast.info('云桌面正在启动', '开机不代表已连接，请等待云端就绪。')
+    else if (updated.status === 'control_error') toast.info('状态上报异常', safeText(updated.last_error))
+    else if (['logged_in', 'ready'].includes(updated.status)) toast.info('已登录', '等待下次守护确认桌面连接')
+    else toast.success('保活已执行', `${safeDisplay(account.label)} 的运行状态已更新`)
   } catch (error: unknown) {
     toast.error('保活未完成', error instanceof Error ? error.message : '请稍后重试')
+    await load(false)
   } finally {
     setBusy(account.id, false)
   }
@@ -123,7 +132,9 @@ async function enableAccount(account: CloudAccount) {
   try {
     const updated = await request<CloudAccount>(`/api/accounts/${account.id}/enable`, { method: 'POST', body: { enabled: true } })
     accounts.value = accounts.value.map((item) => item.id === updated.id ? updated : item)
-    toast.success('已开启守护', safeDisplay(account.label))
+    if (updated.status === 'ticket_pending') toast.info(statusMeta(updated.status).label, exchangeNotice(updated))
+    else if (loginPaused(updated.status)) toast.info(statusMeta(updated.status).label, '请进入账号详情完成登录验证。')
+    else toast.success('已开启守护', safeDisplay(account.label))
   } catch (error: unknown) {
     toast.error('启用失败', error instanceof Error ? error.message : '请稍后重试')
   } finally {
@@ -131,9 +142,10 @@ async function enableAccount(account: CloudAccount) {
   }
 }
 
-function handleSaved() {
+function handleSaved(account: CloudAccount) {
   closeCreate()
-  toast.success('云账号已接入', '正在同步账号运行状态')
+  if (account.status === 'ticket_pending') toast.info(statusMeta(account.status).label, exchangeNotice(account))
+  else toast.success('云账号已接入', '正在同步账号运行状态')
   void load(false)
 }
 
@@ -240,16 +252,20 @@ usePoll(() => load(false), 20_000)
                   </NuxtLink>
                 </td>
                 <td>
-                  <div class="status-cell"><StatusBadge :status="account.status" /><small v-if="account.last_error" :title="safeText(account.last_error)">{{ safeText(account.last_error) }}</small></div>
+                  <div class="status-cell">
+                    <StatusBadge :status="account.status" />
+                    <small v-if="account.status === 'ticket_pending' || account.last_error" :title="accountNote(account)">{{ accountNote(account) }}</small>
+                  </div>
                 </td>
                 <td><div class="mode-cell"><strong>{{ modeLabel(account.mode) }}</strong><span>{{ account.interval_seconds }} 秒间隔</span></div></td>
-                <td><div class="machine-cell"><span :class="{ 'machine-cell--empty': !account.machine_name }">{{ account.machine_name ? safeDisplay(account.machine_name) : '未选择云桌面' }}</span><small>{{ account.enabled ? '自动守护中' : '守护未开启' }}</small></div></td>
+                <td><div class="machine-cell"><span :class="{ 'machine-cell--empty': !account.machine_name }">{{ account.machine_name ? safeDisplay(account.machine_name) : '未选择云桌面' }}</span><small>{{ !account.enabled ? '守护未开启' : loginPaused(account.status) ? '守护已暂停' : '守护已开启' }}</small></div></td>
                 <td><div class="run-cell"><span>{{ relativeTime(account.last_run_at) }}</span><small v-if="account.last_ok_at">成功 {{ relativeTime(account.last_ok_at) }}</small></div></td>
                 <td>
                   <div class="row-actions">
                     <button v-if="!account.enabled" class="btn btn--secondary btn--sm" type="button" :disabled="isBusy(account.id)" @click="enableAccount(account)">
                       <span v-if="isBusy(account.id)" class="spinner" /><AppIcon v-else name="power" :size="14" />启用
                     </button>
+                    <NuxtLink v-else-if="loginPaused(account.status)" class="btn btn--ghost btn--sm" :to="`/accounts/${account.id}`">登录验证</NuxtLink>
                     <button v-else class="btn btn--ghost btn--sm" type="button" :disabled="isBusy(account.id)" @click="connectNow(account)">
                       <span v-if="isBusy(account.id)" class="spinner spinner--dark" /><AppIcon v-else name="pulse" :size="14" />立即保活
                     </button>
@@ -276,9 +292,10 @@ usePoll(() => load(false), 20_000)
               <div><span>最近运行</span><strong>{{ relativeTime(account.last_run_at) }}</strong></div>
               <div v-if="auth.isAdmin.value"><span>所属租户</span><strong>{{ tenantName(account) }}</strong></div>
             </div>
-            <p v-if="account.last_error" class="account-card__error">{{ safeText(account.last_error) }}</p>
+            <p v-if="account.status === 'ticket_pending' || account.last_error" class="account-card__error">{{ accountNote(account) }}</p>
             <div class="account-card__actions">
               <button v-if="!account.enabled" class="btn btn--secondary btn--sm" type="button" :disabled="isBusy(account.id)" @click="enableAccount(account)"><span v-if="isBusy(account.id)" class="spinner spinner--dark" /><AppIcon v-else name="power" :size="14" />启用守护</button>
+              <NuxtLink v-else-if="loginPaused(account.status)" class="btn btn--secondary btn--sm" :to="`/accounts/${account.id}`">登录验证</NuxtLink>
               <button v-else class="btn btn--secondary btn--sm" type="button" :disabled="isBusy(account.id)" @click="connectNow(account)"><span v-if="isBusy(account.id)" class="spinner spinner--dark" /><AppIcon v-else name="pulse" :size="14" />立即保活</button>
               <NuxtLink class="btn btn--ghost btn--sm" :to="`/accounts/${account.id}`">账号详情<AppIcon name="arrow-right" :size="14" /></NuxtLink>
             </div>
