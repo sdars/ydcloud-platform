@@ -203,7 +203,7 @@ id, tenant_id, account_id, action, ok, message, detail, created_at
 
 ```text
 account, device, state {has_token,has_ticket,auth_required,login_pending,token_age_sec?,ticket_age_sec?,ticket_rotation?,ticket_retry_at?,mobile,server_login_uid,
-last_connect_id,client_login_uid}, desktop {connected,auth_stage,step2_code,
+last_connect_id,client_login_uid,token_scheme?,token_uid?,token_fingerprint?,ticket_fingerprint?,token_issued_at?,token_claims?,ticket_claims?,auth_meta?,proactive_refresh_at?,trust_checked_at?,trust_device_count?,trust_current_device_seen?,trust_last_error?,ticket_invalid_at?,ticket_recovery_at?,ticket_recovery_count?}, desktop {connected,auth_stage,step2_code,
 tls,ice_sent,proxy_mode,main_linked,ticket_ok,main_init_seen,agent_logon_sent,
 agent_logon_state,channels_list_seen,auth_complete,display_mode,
 display_frames,display_video_bytes,display_video_packets,cursor,

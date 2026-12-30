@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## v1.0.11 — 2026-12-30
 
 - Persist non-secret token/ticket claims and trusted-device observations. Add
   explicit trusted-device removal with current-device protection, and arm one
