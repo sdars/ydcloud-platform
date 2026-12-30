@@ -521,16 +521,65 @@ class LoginKeepaliveAndTrustTests(unittest.TestCase):
         self.transport.post.side_effect = None
         self.transport.post.return_value = _reply({
             **OK,
-            "body": {"deviceList": [
-                {"deviceUid": self.device.device_uid, "deviceName": "MyPhone", "clientType": "mobile_android"},
-                {"deviceUid": "other-uid", "deviceName": "OtherPC", "clientType": "linux_x86-64"},
+            "body": {"trustDeviceList": [
+                {"deviceUid": self.device.device_uid, "deviceName": "MyPhone", "deviceType": "mobile",
+                 "deviceTypeTranslate": "手机", "deviceSystem": "Android_14",
+                 "recentLoginTime": 1797465337000, "deviceModel": "M2011K2C",
+                 "clientVersion": "V3.5.8.v2"},
+                {"deviceUid": "other-uid", "deviceName": "OtherPC", "deviceType": "desktop",
+                 "deviceTypeTranslate": "电脑", "deviceSystem": "Linux", "recentLoginTime": 1797465000000},
             ]},
         })
         listed = self.run_cmd(bridge.cmd_trust_devices)
         self.assertTrue(listed["ok"])
         self.assertTrue(listed["data"]["current_device_trusted"])
         self.assertEqual(listed["data"]["device_count"], 2)
+        self.assertEqual(listed["data"]["devices"][0]["device_type"], "mobile")
+        self.assertEqual(listed["data"]["devices"][0]["device_type_translate"], "手机")
+        self.assertEqual(listed["data"]["devices"][0]["recent_login_time"], 1797465337000)
         self.assertTrue(self.state.device_trusted)
+        self.assertEqual(self.state.trust_device_count, 2)
+        self.assertTrue(self.state.trust_current_device_seen)
+
+    def test_trust_device_delete_protects_current_and_confirms_provider_truth(self) -> None:
+        self.transport.post.side_effect = [
+            _reply(OK),
+            _reply({**OK, "body": {"trustDeviceList": [
+                {"deviceUid": self.device.device_uid, "deviceName": "MyPhone", "deviceType": "mobile"},
+            ]}}),
+        ]
+        self.args.device_uid = self.device.device_uid
+        guarded = self.run_cmd(bridge.cmd_trust_device_delete)
+        self.assertFalse(guarded["ok"])
+        self.assertTrue(guarded["data"]["current_device"])
+        self.assertEqual(self.transport.post.call_count, 0)
+
+        self.args.device_uid = "other-uid"
+        removed = self.run_cmd(bridge.cmd_trust_device_delete)
+        self.assertTrue(removed["ok"])
+        self.assertTrue(removed["data"]["deleted"])
+        self.assertEqual(self.paths, [builders.DELETE_TRUST_DEVICE_PATH, builders.GET_TRUST_DEVICE_LIST_PATH])
+        self.assertEqual(self.state.trust_device_count, 1)
+        self.assertTrue(self.state.trust_current_device_seen)
+
+    def test_status_projects_token_metadata_without_raw_credentials(self) -> None:
+        header = {"alg": "none", "typ": "JWT"}
+        payload = {"iss": "cem", "uid": "u-1", "iat": 1000, "exp": 2800, "mobile": "13800138000"}
+        import base64, json as _json
+        enc = lambda o: base64.urlsafe_b64encode(_json.dumps(o).encode()).decode().rstrip("=")
+        token = ".".join((enc(header), enc(payload), "sig"))
+        self.state.access_token = token
+        self.state.token_received_at = int(time.time())
+        self.state.token_claims = service.credential_components(token)
+        self.state.token_scheme, self.state.token_uid, _ = service.credential_shape(token)
+        self.state.token_fingerprint = service.credential_fingerprint(token)
+        self.store.save_state("acct1", self.state)
+        status = self.run_cmd(bridge.cmd_status)["data"]["state"]
+        self.assertEqual(status["token_fingerprint"], self.state.token_fingerprint)
+        self.assertNotIn("accessToken", str(status))
+        self.assertNotIn(token, str(status))
+        self.assertEqual(status["token_claims"]["lifetime_sec"], 1800)
+        self.assertEqual(status["token_claims"]["uid"], "u-1")
 
     def test_standalone_runner_login_only_uses_online_status_0(self) -> None:
         state = SessionState(access_token="tok-1")

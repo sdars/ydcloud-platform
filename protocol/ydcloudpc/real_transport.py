@@ -16,7 +16,8 @@ from .builders import (LOGIN_STATUS_LOGOUT, LOGIN_VERIFY_PATH, MACHINE_CONNECT_P
 from .crypto import build_encrypted_post_body, build_signed_path, decode_encrypted_response
 from .env_config import CemEnvironment
 from .redaction import redact
-from .service import (CHECK_USER_PASSWORD_PATH, CHECK_VERIFICATION_CODE_PATH, LOGOUT_PATH, RESOURCE_OPERATE_PATH,
+from .service import (CHECK_USER_PASSWORD_PATH, CHECK_VERIFICATION_CODE_PATH, DELETE_TRUST_DEVICE_PATH,
+                      GET_TRUST_DEVICE_LIST_PATH, LOGOUT_PATH, RESOURCE_OPERATE_PATH,
                       SET_SHUTDOWN_TIME_PATH, TRANSFER_RESOURCE_PATH, VERIFY_ACCESS_TICKET_PATH, acknowledged, auth_reason, is_ok,
                       response_error_code)
 
@@ -25,7 +26,9 @@ _AUTH_PATHS = {LOGIN_VERIFY_PATH, SEND_VERIFY_SMS_PATH, TRUST_DEVICE_PATH, TRUST
                VERIFY_SMS_PATH, VERIFY_TWO_FACTOR_SMS_PATH, VERIFY_ACCESS_TICKET_PATH, LOGOUT_PATH,
                CHECK_USER_PASSWORD_PATH, CHECK_VERIFICATION_CODE_PATH}
 _NO_REPLAY = _AUTH_PATHS | {RESOURCE_OPERATE_PATH, SET_SHUTDOWN_TIME_PATH, TRANSFER_RESOURCE_PATH,
-                            MACHINE_CONNECT_PATH}
+                            MACHINE_CONNECT_PATH, DELETE_TRUST_DEVICE_PATH}
+# A read-only trust list has no mutation to duplicate; leave GET_TRUST_DEVICE_LIST_PATH
+# on the ordinary retry path so an operator action can confirm provider truth.
 
 
 @dataclass

@@ -216,6 +216,13 @@ struct SmsLoginReq {
 }
 
 #[derive(Deserialize)]
+struct TrustDeleteReq {
+    device_uid: String,
+    #[serde(default)]
+    allow_current: bool,
+}
+
+#[derive(Deserialize)]
 struct TrustReq {
     code: String,
     mobile: Option<String>,
@@ -533,13 +540,15 @@ fn wake_account(state: &AppState, schedule: &mut HashMap<String, NextRun>, id: &
 }
 
 fn password_recovery_requested(account: &CloudAccount, res: &BridgeResult) -> bool {
+    let ticket_invalid = res.data["auth_reason"] == "ticket_invalid";
     account.enabled && account.has_password && account.auth_type == "password"
         && !account.login_incomplete()
         && !res.ok && res.data["action"] == "auth_required"
         && res.data["need_sms"] != true && res.data["need_trust"] != true
-        && (res.data["needs_login"] == true || (res.data["password_recovery"] == true
-            && (account.mode == "login_only"
-                || account.machine_id.as_deref().is_some_and(|id| !id.is_empty()))))
+        && (res.data["needs_login"] == true || res.data["password_recovery"] == true
+            || (ticket_invalid && res.data["password_recovery"] != false))
+        && (account.mode == "login_only" || ticket_invalid
+            || account.machine_id.as_deref().is_some_and(|id| !id.is_empty()))
 }
 
 fn sync_discovery(state: &AppState, account: &CloudAccount, result: &BridgeResult) -> anyhow::Result<CloudAccount> {
@@ -1254,8 +1263,54 @@ async fn api_trust_devices(State(state): State<AppState>, headers: HeaderMap, Pa
     }
     let runtime = state.db.account_runtime_dir(&id);
     match state.bridge.trust_devices(&runtime, &account).await {
-        Ok(res) if res.ok => ok(res.data).into_response(),
-        Ok(res) => err(StatusCode::BAD_GATEWAY, res.message),
+        Ok(res) => {
+            let _ = state.db.add_job_log(
+                &account.tenant_id, &account.id, "trust_devices", res.ok,
+                &res.message, res.data.clone(),
+            );
+            if res.ok { ok(res.data).into_response() }
+            else { err(StatusCode::BAD_GATEWAY, res.message) }
+        }
+        Err(e) => err(StatusCode::BAD_GATEWAY, e.to_string()),
+    }
+}
+
+async fn api_trust_device_delete(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Json(req): Json<TrustDeleteReq>,
+) -> Response {
+    let user = match current_user(&state, &headers).await {
+        Ok(u) => u,
+        Err(e) => return e,
+    };
+    let _schedule = state.schedule.lock().await;
+    let account = match state.db.get_cloud_account(&id) {
+        Ok(Some(a)) => a,
+        Ok(None) => return err(StatusCode::NOT_FOUND, "账号不存在"),
+        Err(e) => return err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    };
+    if let Err(e) = ensure_account_access(&user, &account) {
+        return e;
+    }
+    let device_uid = req.device_uid.trim();
+    if device_uid.is_empty() || device_uid.len() > 128 {
+        return err(StatusCode::BAD_REQUEST, "缺少有效的 deviceUid");
+    }
+    let runtime = state.db.account_runtime_dir(&id);
+    match state.bridge.trust_device_delete(&runtime, &account, device_uid, req.allow_current).await {
+        Ok(res) => {
+            let _ = state.db.add_job_log(
+                &account.tenant_id, &account.id, "trust_device_delete", res.ok,
+                &res.message, res.data.clone(),
+            );
+            if res.ok {
+                ok(res.data).into_response()
+            } else {
+                err(StatusCode::BAD_GATEWAY, res.message)
+            }
+        }
         Err(e) => err(StatusCode::BAD_GATEWAY, e.to_string()),
     }
 }
@@ -1800,6 +1855,7 @@ async fn run_server() -> anyhow::Result<()> {
         .route("/accounts/:id/connect-now", post(api_connect_now))
         .route("/accounts/:id/refresh-session", post(api_refresh_session))
         .route("/accounts/:id/trust-devices", get(api_trust_devices))
+        .route("/accounts/:id/trust-devices/delete", post(api_trust_device_delete))
         .route("/accounts/:id/enable", post(api_enable))
         .route("/logs", get(api_logs))
         .route("/tenants", get(api_list_tenants))

@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import type {
   AccountDetailPayload, CloudAccount, DiscoverPayload, JobLog, MachineCandidate,
-  ProtocolDesktopStatus, Tenant
+  ProtocolDesktopStatus, Tenant, TrustDevice, TrustDeviceList
 } from '~/types/api'
 
 definePageMeta({ title: '云账号详情' })
@@ -74,6 +74,14 @@ const runtimeIncomplete = computed(() => protocolData.value?.auth_reason === 'ru
 const desktop = computed<ProtocolDesktopStatus | null>(() => protocolData.value?.desktop || null)
 const protocolState = computed(() => protocolData.value?.state || null)
 const rotationLabel = computed(() => ticketRotationLabel(protocolState.value?.ticket_rotation))
+const trustDevices = ref<TrustDeviceList | null>(null)
+const trustLoading = ref(false)
+const trustError = ref('')
+const trustRemoving = ref('')
+const tokenClaims = computed(() => protocolState.value?.token_claims || {})
+const ticketClaims = computed(() => protocolState.value?.ticket_claims || {})
+const authMetaEntries = computed(() => Object.entries(protocolState.value?.auth_meta || {}))
+const trustRows = computed<TrustDevice[]>(() => trustDevices.value?.devices || [])
 const tenantName = computed(() => {
   if (!account.value || !auth.isAdmin.value) return ''
   return safeDisplay(tenants.value.find((tenant) => tenant.id === account.value?.tenant_id)?.display_name || '未知租户')
@@ -131,6 +139,60 @@ function metricDisplay(value: string) {
 
 function setBusy(key: string) { actionBusy.value = key }
 function clearBusy() { actionBusy.value = '' }
+
+function claimValue(value: unknown): string {
+  if (value === null || value === undefined || value === '') return '未返回'
+  if (typeof value === 'number') {
+    if (value > 1_000_000_000) return formatDate(value * 1000)
+    return String(value)
+  }
+  if (typeof value === 'object') return JSON.stringify(value)
+  return safeText(String(value))
+}
+
+function claimSeconds(value: unknown): string {
+  const n = Number(value)
+  if (!Number.isFinite(n) || n <= 0) return '未返回'
+  return Math.floor(n / 60) + ' 分钟'
+}
+
+async function loadTrustDevices() {
+  if (!account.value) return
+  if (!protocolState.value?.has_token) { trustDevices.value = null; trustError.value = ''; return }
+  trustLoading.value = true
+  try {
+    trustDevices.value = await request<TrustDeviceList>('/api/accounts/' + account.value.id + '/trust-devices')
+    trustError.value = ''
+  } catch (error: unknown) {
+    trustError.value = error instanceof Error ? error.message : '可信设备列表加载失败'
+    trustDevices.value = null
+  } finally {
+    trustLoading.value = false
+  }
+}
+
+async function removeTrustDevice(device: TrustDevice) {
+  if (!account.value || trustRemoving.value) return
+  const uid = String(device.device_uid || '')
+  if (!uid) return
+  if (device.is_current_device) {
+    toast.error('当前设备受保护', '当前设备正在用于保活，不能直接移除。请先停止当前设备或人工确认。')
+    return
+  }
+  trustRemoving.value = uid
+  try {
+    await request('/api/accounts/' + account.value.id + '/trust-devices/delete', {
+      method: 'POST', body: { device_uid: uid }
+    })
+    toast.success('可信设备已移除', device.device_name ? safeDisplay(device.device_name) : '列表已更新')
+    await load()
+    await loadTrustDevices()
+  } catch (error: unknown) {
+    toast.error('移除可信设备失败', error instanceof Error ? error.message : '请稍后重试')
+  } finally {
+    trustRemoving.value = ''
+  }
+}
 
 function selectTab(tab: TabKey) {
   activeTab.value = tab
@@ -639,6 +701,55 @@ usePoll(() => {
             <div v-else class="mini-empty"><AppIcon name="activity" :size="19" /><span>{{ logsError || '该账号还没有运行记录。' }}</span></div>
           </section>
         </div>
+        <div class="overview-grid overview-grid--bottom">
+          <section class="surface section-card">
+            <header class="section-card__head"><div><p class="eyebrow">TOKEN SHAPE</p><h2>访问凭据内容</h2></div><span class="section-meta">仅展示非密摘要</span></header>
+            <dl class="telemetry-list">
+              <div><dt>凭据方案</dt><dd class="mono">{{ protocolState?.token_scheme || (protocolState?.has_token ? 'opaque' : '未返回') }}</dd></div>
+              <div><dt>签发主体 UID</dt><dd class="mono">{{ protocolState?.token_uid || '未返回' }}</dd></div>
+              <div><dt>凭据指纹</dt><dd class="mono">{{ protocolState?.token_fingerprint || '未返回' }}</dd></div>
+              <div><dt>票据指纹</dt><dd class="mono">{{ protocolState?.ticket_fingerprint || '未返回' }}</dd></div>
+              <div><dt>签发时间</dt><dd>{{ protocolState?.token_issued_at ? formatDate(protocolState.token_issued_at * 1000) : '未返回' }}</dd></div>
+              <div v-if="tokenClaims.iss"><dt>JWT iss</dt><dd class="mono">{{ claimValue(tokenClaims.iss) }}</dd></div>
+              <div v-if="tokenClaims.uid || tokenClaims.userId"><dt>JWT 用户</dt><dd class="mono">{{ claimValue(tokenClaims.uid || tokenClaims.userId) }}</dd></div>
+              <div v-if="tokenClaims.iat"><dt>JWT iat</dt><dd>{{ claimValue(tokenClaims.iat) }}</dd></div>
+              <div v-if="tokenClaims.exp"><dt>JWT exp</dt><dd>{{ claimValue(tokenClaims.exp) }}</dd></div>
+              <div v-if="tokenClaims.lifetime_sec"><dt>JWT 有效期</dt><dd>{{ claimSeconds(tokenClaims.lifetime_sec) }}</dd></div>
+              <div v-if="ticketClaims.exp"><dt>票据 exp</dt><dd>{{ claimValue(ticketClaims.exp) }}</dd></div>
+              <div v-if="ticketClaims.lifetime_sec"><dt>票据有效期</dt><dd>{{ claimSeconds(ticketClaims.lifetime_sec) }}</dd></div>
+              <div v-if="authMetaEntries.length"><dt>登录返回字段</dt><dd>{{ authMetaEntries.map(([key, value]) => key + ': ' + claimValue(value)).join(' · ') }}</dd></div>
+            </dl>
+          </section>
+
+          <section class="surface section-card">
+            <header class="section-card__head">
+              <div><p class="eyebrow">TRUSTED DEVICES</p><h2>可信设备</h2></div>
+              <button v-if="protocolState?.has_token" class="text-button" type="button" :disabled="trustLoading" @click="loadTrustDevices">{{ trustLoading ? '读取中' : '刷新列表' }}</button>
+            </header>
+            <dl class="telemetry-list">
+              <div><dt>当前设备已绑定</dt><dd>{{ protocolState?.trust_current_device_seen || protocolState?.device_trusted ? '是' : '未确认' }}</dd></div>
+              <div><dt>可信设备数</dt><dd>{{ protocolState?.trust_device_count ?? trustDevices?.device_count ?? 0 }}</dd></div>
+              <div v-if="protocolState?.trust_checked_at"><dt>最近核对</dt><dd>{{ formatDate(protocolState.trust_checked_at * 1000) }}</dd></div>
+              <div v-if="protocolState?.trust_last_error"><dt>最近错误</dt><dd>{{ safeText(protocolState.trust_last_error) }}</dd></div>
+              <div v-if="protocolState?.ticket_invalid_at"><dt>票据失效事件</dt><dd>{{ formatDate(protocolState.ticket_invalid_at * 1000) }}</dd></div>
+              <div v-if="protocolState?.ticket_recovery_count"><dt>票据恢复次数</dt><dd>{{ protocolState.ticket_recovery_count }}</dd></div>
+            </dl>
+            <div v-if="!protocolState?.has_token" class="mini-empty"><AppIcon name="shield" :size="19" /><span>登录后可读取云端可信设备列表。</span></div>
+            <div v-else-if="trustError" class="inline-error"><AppIcon name="alert" :size="16" /><span>{{ trustError }}</span></div>
+            <div v-else-if="trustRows.length" class="mini-log-list">
+              <div v-for="device in trustRows" :key="device.device_uid || device.device_name" class="mini-log">
+                <span class="mini-log__status" :class="{ 'mini-log__status--failed': !device.is_current_device }"><AppIcon :name="device.is_current_device ? 'check' : 'shield'" :size="12" /></span>
+                <span class="mini-log__copy">
+                  <strong>{{ safeDisplay(device.device_name) || '未命名设备' }}<span v-if="device.is_current_device" class="recommend-badge">当前设备</span></strong>
+                  <small>{{ [device.device_type_translate || device.device_type, device.device_system, device.device_model, device.client_version].filter(Boolean).join(' · ') }}</small>
+                  <small v-if="device.recent_login_time">最近登录：{{ formatDate(Number(device.recent_login_time) > 1e12 ? Number(device.recent_login_time) : Number(device.recent_login_time) * 1000) }}</small>
+                </span>
+                <button class="text-button" type="button" :disabled="Boolean(trustRemoving) || device.is_current_device" @click="removeTrustDevice(device)">{{ trustRemoving === device.device_uid ? '移除中' : '移除' }}</button>
+              </div>
+            </div>
+            <div v-else class="mini-empty"><AppIcon name="shield" :size="19" /><span>{{ trustLoading ? '正在读取可信设备…' : '云端暂未返回可信设备列表。' }}</span></div>
+          </section>
+        </div>
       </div>
 
       <div v-else-if="activeTab === 'session'" class="tab-panel">
@@ -720,6 +831,7 @@ usePoll(() => {
               <div><dt>访问凭据</dt><dd>{{ protocolState?.has_token ? '已获取' : '未获取' }}</dd></div>
               <div><dt>登录票据</dt><dd>{{ protocolState?.has_ticket ? '已获取' : '未获取' }}</dd></div>
               <div v-if="rotationLabel"><dt>最近一次换票</dt><dd>{{ rotationLabel }}</dd></div>
+              <div v-if="protocolState?.proactive_refresh_at"><dt>下次主动刷新</dt><dd>{{ formatDate(protocolState.proactive_refresh_at * 1000) }}</dd></div>
               <div><dt>绑定手机</dt><dd>{{ protocolState?.mobile ? maskPhone(protocolState.mobile) : '未返回' }}</dd></div>
               <div><dt>最近连接</dt><dd>{{ account.connect_id ? maskIdentifier(account.connect_id) : '尚无连接' }}</dd></div>
               <div><dt>协议返回</dt><dd>{{ protocol?.ok ? '状态正常' : (safeText(protocol?.message) || '暂无协议响应') }}</dd></div>

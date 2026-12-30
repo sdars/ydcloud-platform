@@ -350,6 +350,27 @@ impl ProtocolBridge {
         self.account_request("trust-devices", runtime_dir, account, None).await
     }
 
+    pub async fn trust_device_delete(
+        &self,
+        runtime_dir: &Path,
+        account: &CloudAccount,
+        device_uid: &str,
+        allow_current: bool,
+    ) -> Result<BridgeResult> {
+        let day = chrono::Local::now().format("%Y-%m-%d").to_string();
+        self.request(json!({
+            "command": "trust-device-delete", "runtime": runtime_dir, "account_id": account.id,
+            "log_dir": self.log_root.join(day).join(&account.id),
+            "device_uid": device_uid, "allow_current": allow_current,
+            "settings": {
+                "mode": account.mode, "interval_seconds": account.interval_seconds,
+                "auto_power_on": false,
+                "machine_id": account.machine_id, "machine_name": account.machine_name,
+                "instance_id": account.instance_id, "resource_pool_uid": account.resource_pool_uid
+            }
+        })).await
+    }
+
     async fn account_request(&self, command: &str, runtime_dir: &Path, account: &CloudAccount, operate: Option<&str>) -> Result<BridgeResult> {
         let day = chrono::Local::now().format("%Y-%m-%d").to_string();
         let mut request = json!({

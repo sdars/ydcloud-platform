@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import json
 import time
 from dataclasses import dataclass
@@ -118,6 +119,63 @@ def auth_reason(response: Any) -> str:
         # A bare business 401 is a denial, not proof of a time limit.
         return "blocked" if message else "unauthorized"
     return ""
+
+
+def credential_shape(value: str) -> tuple[str, str, str]:
+    """Return (scheme, issuer_uid, suffix) without persisting the secret."""
+    text = str(value or "").strip()
+    if not text:
+        return "", "", ""
+    parts = text.split(":")
+    scheme = parts[0] if len(parts) >= 3 else "opaque"
+    issuer = parts[1] if len(parts) >= 3 and parts[1].isdigit() else ""
+    # Do not echo a visible substring of the bearer value. A short non-
+    # reversible reference is enough to distinguish two issuances in the UI.
+    suffix = credential_fingerprint(text)[-8:]
+    return scheme[:16], issuer[:32], suffix
+
+
+def credential_fingerprint(value: str) -> str:
+    """Short hash, enough to compare two credentials without revealing them."""
+    text = str(value or "")
+    if not text:
+        return ""
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()[:16]
+
+
+def credential_components(value: str) -> dict[str, Any]:
+    """Decode the non-secret claims of a JWT-shaped CEM accessToken.
+
+    The mobile client treats accessToken as an opaque bearer value. For
+    diagnostics we may inspect its public claims, but the signature, raw
+    token and issuer-specific private material are never persisted.
+    """
+    text = str(value or "").strip()
+    out: dict[str, Any] = {}
+    parts = text.split(".")
+    if len(parts) != 3 or not all(parts):
+        return out
+    try:
+        import base64
+
+        payload = parts[1] + "=" * (-len(parts[1]) % 4)
+        claims = json.loads(base64.urlsafe_b64decode(payload.encode("ascii")))
+    except (ValueError, UnicodeError, json.JSONDecodeError):
+        return out
+    if not isinstance(claims, dict):
+        return out
+    for key in ("iss", "sub", "aud", "exp", "iat", "nbf", "jti", "scope", "client_id",
+                "token_type", "uid", "userId", "tenantId", "userName", "mobile"):
+        item = claims.get(key)
+        if isinstance(item, str):
+            out[key] = item[:120]
+        elif isinstance(item, (int, float, bool)):
+            out[key] = item
+        elif isinstance(item, list) and len(str(item)) <= 200:
+            out[key] = item
+    if isinstance(out.get("exp"), (int, float)) and isinstance(out.get("iat"), (int, float)):
+        out["lifetime_sec"] = int(out["exp"] - out["iat"])
+    return out
 
 
 def _credential(body: Mapping[str, Any], *keys: str) -> str | None:
@@ -363,6 +421,16 @@ class CloudPcProtocolClient:
         now = int(time.time())
         token = _credential(body, "accessToken", "token")
         ticket = _credential(body, "accessTicket", "ticket")
+        # Never persist the raw credential in metadata. Keep only a stable
+        # shape/fingerprint so operators can compare issuance without a dump.
+        if token:
+            self.state.token_scheme, self.state.token_uid, _ = credential_shape(token)
+            self.state.token_fingerprint = credential_fingerprint(token)
+            self.state.token_issued_at = float(now)
+            self.state.token_claims = credential_components(token)
+        if ticket:
+            self.state.ticket_fingerprint = credential_fingerprint(ticket)
+            self.state.ticket_claims = credential_components(ticket)
         self.state.last_login_response = None
         self.state.access_token = token
         self.state.token_received_at = now if token else 0
@@ -379,6 +447,8 @@ class CloudPcProtocolClient:
         if ticket is None and not exchange:
             self.state.access_ticket = None
             self.state.ticket_received_at = 0
+            self.state.ticket_fingerprint = ""
+            self.state.ticket_claims = {}
         elif ticket and ticket != self.state.access_ticket:
             self.state.access_ticket = ticket
             self.state.ticket_received_at = now
@@ -694,6 +764,25 @@ class CloudPcProtocolClient:
             if body.get("code") and body.get("refreshCode"):
                 self.state.code = str(body["code"])
                 self.state.refresh_code = str(body["refreshCode"])
+            # Preserve the provider's non-secret account/issuance fields so the
+            # console can show the full token context without persisting raw
+            # credentials. Whitelist keeps arbitrary response data out of state.
+            meta = dict(self.state.auth_meta or {})
+            for key in ("userName", "mobile", "ip", "isChangePassword", "autoLoginMaxDays",
+                        "clientUserName", "userNameAndTentNameList",
+                        "isCurrentDeviceTrustBeforeLogin", "userId", "userStatus",
+                        "realNameStatus", "whiteTenant", "tenantId", "tenantName",
+                        "loginTime", "lastLoginTime", "accountType", "orgId", "orgName",
+                        "deviceLimit", "trustDeviceLimit"):
+                if key in body:
+                    value = body[key]
+                    if isinstance(value, str):
+                        value = value[:120]
+                    elif isinstance(value, (list, dict)):
+                        value = value if len(str(value)) <= 400 else None
+                    if value is not None:
+                        meta[key] = value
+            self.state.auth_meta = meta
         for attr, keys in {
             "mobile": ("mobile", "phone"),
             "server_login_uid": ("loginUid",),

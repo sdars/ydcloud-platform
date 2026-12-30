@@ -231,6 +231,70 @@ def _password_recovery_due(state: SessionState) -> bool:
     return not previous or time.time() - previous >= PASSWORD_RECOVERY_COOLDOWN
 
 
+def _credential_metadata(state: SessionState) -> dict[str, Any]:
+    """Project non-secret credential shape; raw token/ticket never leave state."""
+    meta: dict[str, Any] = {}
+    for key in ("token_scheme", "token_uid", "token_fingerprint",
+                "ticket_fingerprint"):
+        value = getattr(state, key, "")
+        if value:
+            meta[key] = str(value)
+    if getattr(state, "token_issued_at", 0):
+        meta["token_issued_at"] = float(state.token_issued_at)
+    claims = getattr(state, "token_claims", {}) or {}
+    if isinstance(claims, dict) and claims:
+        # JWT claims are provider metadata, not a credential. Keep a fixed
+        # projection so a future provider field cannot leak through verbatim.
+        allowed_claims = ("iss", "sub", "aud", "exp", "iat", "nbf", "jti", "scope",
+                          "client_id", "token_type", "uid", "userId", "tenantId",
+                          "userName", "mobile", "lifetime_sec")
+        safe_claims = {}
+        for key in allowed_claims:
+            if key in claims and claims[key] not in (None, "", [], {}):
+                value = claims[key]
+                safe_claims[key] = redact(value) if isinstance(value, str) else value
+        if safe_claims:
+            meta["token_claims"] = safe_claims
+    ticket_claims = getattr(state, "ticket_claims", {}) or {}
+    if isinstance(ticket_claims, dict) and ticket_claims:
+        allowed_ticket = ("iss", "sub", "aud", "exp", "iat", "nbf", "jti", "scope",
+                          "client_id", "token_type", "uid", "userId", "tenantId",
+                          "userName", "mobile", "lifetime_sec")
+        safe_ticket = {}
+        for key in allowed_ticket:
+            if key in ticket_claims and ticket_claims[key] not in (None, "", [], {}):
+                value = ticket_claims[key]
+                safe_ticket[key] = redact(value) if isinstance(value, str) else value
+        if safe_ticket:
+            meta["ticket_claims"] = safe_ticket
+    auth_meta = getattr(state, "auth_meta", {}) or {}
+    if isinstance(auth_meta, dict) and auth_meta:
+        # Whitelisted provider fields only: never echo arbitrary response data.
+        allowed = ("userName", "mobile", "ip", "isChangePassword", "autoLoginMaxDays",
+                   "clientUserName", "userNameAndTentNameList", "isCurrentDeviceTrustBeforeLogin",
+                   "userId", "userStatus", "realNameStatus", "whiteTenant",
+                   "tenantId", "tenantName", "loginTime", "lastLoginTime", "accountType",
+                   "orgId", "orgName", "deviceLimit", "trustDeviceLimit")
+        safe = {}
+        for key in allowed:
+            if key in auth_meta and auth_meta[key] not in (None, "", [], {}):
+                safe[key] = redact(auth_meta[key]) if isinstance(auth_meta[key], str) else auth_meta[key]
+        if safe:
+            meta["auth_meta"] = safe
+    return meta
+
+
+def _trust_metadata(state: SessionState) -> dict[str, Any]:
+    meta: dict[str, Any] = {}
+    for key in ("trust_checked_at", "trust_device_count", "trust_current_device_seen",
+                "trust_last_error", "ticket_invalid_at", "ticket_recovery_at",
+                "ticket_recovery_count"):
+        value = getattr(state, key, None)
+        if value not in (None, "", 0, 0.0, False):
+            meta[key] = value
+    return meta
+
+
 def _credential_ages(state: SessionState) -> dict[str, int]:
     """Age since receipt is evidence, not an expiry estimate. Omit unknowns."""
     now = int(time.time())
@@ -268,9 +332,15 @@ def _auth_rejected(client, cause: AuthenticationRequired) -> tuple[str, str]:
         client.ticket_result = "unconfirmed_rejected"
     elif not client.ticket_result:
         client.ticket_result = "missing_ticket" if eligible and not state.access_ticket else "skipped"
+    ticket_invalid = client.ticket_result == "ticket_invalid" or cause.reason == "ticket_invalid"
+    prior_ticket_invalid_at = float(getattr(state, "ticket_invalid_at", 0) or 0)
     state.clear_credentials()
     state.auth_refresh_pending = False
     state.auth_required = True
+    # A ticket-invalid incident is recoverable by exactly one password login.
+    # Arm it without consuming the cooldown; the worker request consumes that
+    # timestamp immediately before its network call. An ordinary 401 retains
+    # the pre-existing eligibility rule.
     state.password_recovery_allowed = bool(eligible and _password_recovery_due(state))
     if client.ticket_result in {"trust", "sms", "blocked"} or cause.reason in {"trust", "sms", "blocked"}:
         message = "云端要求人工验证或拒绝访问，请在控制台确认登录"
@@ -284,6 +354,13 @@ def _auth_rejected(client, cause: AuthenticationRequired) -> tuple[str, str]:
         message = "换票未返回有效访问凭据，请手动确认登录"
     else:
         message = "当前登录凭据不可用，请重新登录"
+    # A ticket the provider declared invalid cannot be renewed by
+    # verifyAccessTicket. Extra state lets the caller run one bounded
+    # password login without inventing a new ticket-lifetime rule.
+    if ticket_invalid:
+        state.ticket_invalid_at = prior_ticket_invalid_at or float(time.time())
+    else:
+        state.ticket_invalid_at = 0.0
     return "auth_required", message
 
 
@@ -335,9 +412,18 @@ def _auth_failure(store, client, args, cause: AuthenticationRequired) -> None:
     store.save_state(args.account_id, state)
     if action == "control_error" and _deferred_exchange(client, evidence={"auth_reason": cause.reason, **ages}):
         return
+    ticket_invalid = bool(state.ticket_invalid_at and cause.reason == "ticket_invalid")
+    if ticket_invalid:
+        # This is an explicit "must sign in again" verdict, not an inferred
+        # TTL. Arm one password attempt only when not already awaiting a
+        # persisted exchange and the cooldown permits it. Rust still requires
+        # has_password before it sends the separate worker request.
+        state.password_recovery_allowed = _password_recovery_due(state) and not state.auth_refresh_pending
+        store.save_state(args.account_id, state)
     out(False, {"action": action, "control_ok": False, "connect_id": state.last_connect_id,
                 "auth_reason": cause.reason, **_ticket_evidence(client), **ages,
                 "password_recovery": state.password_recovery_allowed, "power_state": "unknown",
+                "ticket_invalid_at": state.ticket_invalid_at if ticket_invalid else 0.0,
                 **_close_evidence(args.runtime)}, message)
 
 
@@ -471,6 +557,11 @@ def _pulse_double_stream(
     if res.ok:
         state.double_stream_last_ok_at = time.time()
     if res.ticket_invalid:
+        # The push code is an explicit provider verdict. Persist it before
+        # raising so a crash cannot lose the one bounded recovery window;
+        # actual re-authentication stays in the Rust-issued recover-login job.
+        state.ticket_invalid_at = float(time.time())
+        state.auth_refresh_pending = False
         raise AuthenticationRequired(
             "云端双向流推送登录票据已失效，请重新登录",
             allow_exchange=False,
@@ -856,6 +947,8 @@ def _complete_login(store, client, args, result, *, automated=False) -> None:
                    and state.ticket_retry_at > 0 and client.ticket_result in TRANSIENT_EXCHANGE)
     state.auth_refresh_pending = ok or pending
     state.auth_required = not (ok or pending)
+    if ok:
+        _cleanup_login_transients(state)
     store.save_state(args.account_id, state)
     if pending and _deferred_exchange(client):
         return
@@ -917,6 +1010,9 @@ def cmd_recover_login(args: argparse.Namespace) -> None:
     state.auth_required = True
     state.password_recovery_allowed = False
     state.last_password_recovery_at = time.time()
+    if state.ticket_invalid_at:
+        state.ticket_recovery_at = state.last_password_recovery_at
+        state.ticket_recovery_count = int(state.ticket_recovery_count or 0) + 1
     store.save_state(args.account_id, state)
     try:
         result = client.password_login(args.password)
@@ -963,8 +1059,7 @@ def _require_session(store, client, args) -> None:
     if not state.access_token:
         try:
             client.require_session()
-        except ProtocolError:
-            # Manual discovery/operations must also observe a ticket retry deadline.
+        except Exception:
             store.save_state(args.account_id, state)
             raise
         state.auth_refresh_pending = True
@@ -1008,6 +1103,21 @@ def cmd_select_machine(args: argparse.Namespace) -> None:
     store.save_account(account)
     out(True, {"machine_id": account.machine_id, "machine_name": account.machine_name,
                "instance_id": account.instance_id, "resource_pool_uid": account.resource_pool_uid})
+
+
+def _cleanup_login_transients(state: SessionState) -> None:
+    """Drop one-off stale artifacts after a new password login succeeds.
+
+    A re-authentication invalidates the old ticket-invalid recovery window and
+    old trusted-device observations. It must not leave a stale failure flag
+    that would make the next ordinary scheduler tick look like another incident.
+    """
+    state.ticket_invalid_at = 0.0
+    state.ticket_recovery_at = 0.0
+    state.password_recovery_allowed = False
+    state.ticket_retry_at = 0.0
+    state.ticket_fail_streak = 0
+    state.trust_last_error = ""
 
 
 BOOT_WAIT = 180
@@ -1108,6 +1218,8 @@ def cmd_status(args: argparse.Namespace) -> None:
             "server_login_uid": state.server_login_uid,
             "last_connect_id": state.last_connect_id,
             "client_login_uid": state.client_login_uid,
+            **_credential_metadata(state),
+            **_trust_metadata(state),
         },
         "desktop": (public_desktop_status(args.account_id)
                     if (Path(args.runtime) / "desktop_holder" / "status.json").is_file()
@@ -1326,8 +1438,11 @@ def cmd_keepalive_tick(args: argparse.Namespace) -> None:
 
         if state.auth_required or not (state.access_token or state.access_ticket):
             save_progress(store, args.account_id, account, state)
+            ticket_invalid = bool(state.ticket_invalid_at)
             out(False, {"action": "auth_required", "needs_login": not state.auth_required,
                         "password_recovery": state.password_recovery_allowed, "power_state": "unknown",
+                        "auth_reason": "ticket_invalid" if ticket_invalid else "",
+                        "ticket_invalid_at": state.ticket_invalid_at if ticket_invalid else 0.0,
                         "connect_id": state.last_connect_id, **_close_evidence(args.runtime)}, "请完成云账号登录")
             return
 
@@ -1565,12 +1680,15 @@ def _keepalive_login_only(
         if _already_waiting(client):
             return
         if state.auth_required or not (state.access_token or state.access_ticket):
+            ticket_invalid = bool(state.ticket_invalid_at)
             save_progress(store, args.account_id, account, state)
             out(False, {
                 "mode": "login_only",
                 "action": "auth_required",
                 "needs_login": not state.auth_required,
                 "password_recovery": state.password_recovery_allowed,
+                "auth_reason": "ticket_invalid" if ticket_invalid else "",
+                "ticket_invalid_at": state.ticket_invalid_at if ticket_invalid else 0.0,
                 "control_ok": False,
                 "connect_id": None,
             }, "请完成云账号登录")
@@ -1701,6 +1819,20 @@ def cmd_refresh_session(args: argparse.Namespace) -> None:
         }, _safe_error(exc))
 
 
+def _trust_device_fields(item: dict[str, Any]) -> dict[str, Any]:
+    """Project one getTrustDeviceList row, keeping the provider's real keys."""
+    return {
+        "device_name": str(redact(str(item.get("deviceName") or "")))[:80],
+        "device_type": str(item.get("deviceType") or item.get("clientType") or "")[:40],
+        "device_type_translate": str(item.get("deviceTypeTranslate") or "")[:40],
+        "device_system": str(item.get("deviceSystem") or item.get("operatingSystem") or "")[:60],
+        "device_model": str(item.get("deviceModel") or "")[:60],
+        "client_version": str(item.get("clientVersion") or "")[:40],
+        "recent_login_time": item.get("recentLoginTime") or item.get("loginTime")
+        or item.get("lastLoginTime") or item.get("createTime") or None,
+    }
+
+
 def cmd_trust_devices(args: argparse.Namespace) -> None:
     """Query CEM trusted device list and report whether current deviceUid is bound."""
     store, client, account, device, state, _ = build_client(args)
@@ -1725,14 +1857,12 @@ def cmd_trust_devices(args: argparse.Namespace) -> None:
             is_current = bool(current_uid and uid == current_uid)
             if is_current:
                 current_trusted = True
-            devices.append({
-                "device_name": str(redact(str(item.get("deviceName") or "")))[:80],
-                "client_type": str(item.get("clientType") or "")[:40],
-                "device_model": str(item.get("deviceModel") or "")[:60],
-                "operating_system": str(item.get("operatingSystem") or "")[:40],
-                "login_time": str(item.get("loginTime") or item.get("lastLoginTime") or item.get("createTime") or "")[:40],
-                "is_current_device": is_current,
-            })
+            devices.append({"device_uid": str(item.get("deviceUid") or item.get("deviceId") or "")[:80],
+                            **_trust_device_fields(item), "is_current_device": is_current})
+        state.trust_checked_at = time.time()
+        state.trust_device_count = len(devices)
+        state.trust_current_device_seen = current_trusted
+        state.trust_last_error = ""
         if current_trusted:
             state.device_trusted = True
         state.auth_refresh_pending = False
@@ -1744,8 +1874,65 @@ def cmd_trust_devices(args: argparse.Namespace) -> None:
             **_ticket_evidence(client),
         }, "")
     except AuthenticationRequired as exc:
+        state.trust_last_error = "auth_required"
         _auth_failure(store, client, args, exc)
     except (ProtocolError, RequestException, TimeoutError, ConnectionError) as exc:
+        state.trust_last_error = _safe_error(exc)
+        save_progress(store, args.account_id, account, state)
+        if _deferred_exchange(client):
+            return
+        out(False, {"action": "control_error", "control_ok": False, **_ticket_evidence(client)}, _safe_error(exc))
+
+
+def cmd_trust_device_delete(args: argparse.Namespace) -> None:
+    """Delete one trusted device, with an explicit guard for the current one."""
+    device_uid = str(getattr(args, "device_uid", "") or "").strip()
+    if not device_uid or len(device_uid) > 128:
+        out(False, {}, "缺少有效的 deviceUid")
+        return
+    store, client, account, device, state, _ = build_client(args)
+    try:
+        _require_session(store, client, args)
+        if device_uid.lower() == (device.device_uid or "").strip().lower() and not getattr(args, "allow_current", False):
+            out(False, {"deleted": False, "current_device": True},
+                "拒绝删除当前正在使用的可信设备；如确需删除，请显式确认")
+            return
+        resp = client.delete_trust_device(device_uid)
+        require_authorized(resp)
+        deleted = acknowledged(resp)
+        if not deleted:
+            raise ProtocolError("云端未确认删除可信设备")
+        # Re-read the list so the caller sees provider truth, not a local guess.
+        listed = client.get_trust_device_list()
+        require_authorized(listed)
+        body = response_body(listed)
+        raw_list = body if isinstance(body, list) else (
+            body.get("deviceList") or body.get("list") or body.get("trustDeviceList") or []
+            if isinstance(body, dict) else []
+        )
+        remaining = [str(item.get("deviceUid") or item.get("deviceId") or "")
+                     for item in raw_list if isinstance(item, dict)]
+        present = device_uid.lower() in {uid.strip().lower() for uid in remaining}
+        state.trust_checked_at = time.time()
+        state.trust_device_count = len(remaining)
+        state.trust_current_device_seen = any(
+            uid.strip().lower() == (device.device_uid or "").strip().lower() for uid in remaining)
+        state.trust_last_error = ""
+        if not state.trust_current_device_seen:
+            state.device_trusted = False
+        save_progress(store, args.account_id, account, state)
+        out(not present, {
+            "deleted": not present,
+            "current_device": device_uid.lower() == (device.device_uid or "").strip().lower(),
+            "device_count": len(remaining),
+            "current_device_trusted": state.trust_current_device_seen,
+            **_ticket_evidence(client),
+        }, "" if not present else "云端仍返回该可信设备")
+    except AuthenticationRequired as exc:
+        state.trust_last_error = "auth_required"
+        _auth_failure(store, client, args, exc)
+    except (ProtocolError, RequestException, TimeoutError, ConnectionError) as exc:
+        state.trust_last_error = _safe_error(exc)
         save_progress(store, args.account_id, account, state)
         if _deferred_exchange(client):
             return
@@ -1800,6 +1987,7 @@ def worker_request(line: str, secrets: str) -> None:
         "keepalive-tick": cmd_keepalive_tick,
         "refresh-session": cmd_refresh_session,
         "trust-devices": cmd_trust_devices,
+        "trust-device-delete": cmd_trust_device_delete,
         "operate": cmd_operate,
         "recover-login": cmd_recover_login,
         "update-account": cmd_update_account,
@@ -1814,6 +2002,8 @@ def worker_request(line: str, secrets: str) -> None:
             account_id=request["account_id"], runtime=request["runtime"], secrets=secrets,
             log_dir=request.get("log_dir"), timeout=25, settings=request.get("settings"),
             operate=request.get("operate") or "",
+            device_uid=request.get("device_uid") or "",
+            allow_current=request.get("allow_current") is True,
             cleanup=cleanup, password=request.pop("password", "") if command is cmd_recover_login else "",
         )
         try:
@@ -1926,6 +2116,11 @@ def main() -> int:
     p = sub.add_parser("trust-devices")
     p.add_argument("account_id")
 
+    p = sub.add_parser("trust-device-delete")
+    p.add_argument("account_id")
+    p.add_argument("--device-uid", required=True)
+    p.add_argument("--allow-current", action="store_true")
+
     p = sub.add_parser("update-account")
     p.add_argument("account_id")
     p.add_argument("--mode", default="")
@@ -1960,6 +2155,7 @@ def main() -> int:
             "keepalive-tick": cmd_keepalive_tick,
             "refresh-session": cmd_refresh_session,
             "trust-devices": cmd_trust_devices,
+            "trust-device-delete": cmd_trust_device_delete,
             "update-account": cmd_update_account,
             "logout": cmd_logout,
         }[args.cmd](args)

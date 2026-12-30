@@ -234,6 +234,20 @@ def main() -> None:
     p_ticket.add_argument("--timeout", type=float, default=20.0)
     p_ticket.add_argument("--retries", type=int, default=2)
 
+    p_devices = sub.add_parser("trust-devices", help="读取 CEM 可信设备列表并标记当前设备")
+    p_devices.add_argument("account_id")
+    p_devices.add_argument("--log-dir", default=DEFAULT_LOG_DIR)
+    p_devices.add_argument("--timeout", type=float, default=20.0)
+    p_devices.add_argument("--retries", type=int, default=2)
+
+    p_device_delete = sub.add_parser("trust-device-delete", help="删除一个可信设备，当前设备默认受保护")
+    p_device_delete.add_argument("account_id")
+    p_device_delete.add_argument("--device-uid", required=True)
+    p_device_delete.add_argument("--allow-current", action="store_true")
+    p_device_delete.add_argument("--log-dir", default=DEFAULT_LOG_DIR)
+    p_device_delete.add_argument("--timeout", type=float, default=20.0)
+    p_device_delete.add_argument("--retries", type=int, default=2)
+
     p_disc = sub.add_parser("discover-machines")
     p_disc.add_argument("account_id")
     p_disc.add_argument("--log-dir", default="tmp/测试记录/2026-07-07/协议机器列表")
@@ -620,6 +634,19 @@ def main() -> None:
         result = client.trust_device(args.code, args.mobile)
         store.save_state(args.account_id, state)
         print_json({"ok": result.ok, "message": result.message, "state": state.to_json()})
+    elif args.cmd == "trust-devices":
+        client = make_real_client(args, cfg, dev, state)
+        resp = client.get_trust_device_list()
+        store.save_state(args.account_id, state)
+        print_json({"ok": is_ok(resp), "response": resp})
+    elif args.cmd == "trust-device-delete":
+        client = make_real_client(args, cfg, dev, state)
+        if args.device_uid.strip().lower() == dev.device_uid.strip().lower() and not args.allow_current:
+            print_json({"ok": False, "deleted": False, "current_device": True, "message": "当前设备受保护，使用 --allow-current 显式确认"})
+        else:
+            resp = client.delete_trust_device(args.device_uid.strip())
+            store.save_state(args.account_id, state)
+            print_json({"ok": is_ok(resp), "deleted": is_ok(resp), "response": resp})
     elif args.cmd == "verify-ticket":
         client = make_real_client(args, cfg, dev, state)
         try:

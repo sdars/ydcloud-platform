@@ -129,6 +129,22 @@ export interface ProtocolState {
   token_age_sec?: number
   ticket_age_sec?: number
   ticket_rotation?: 'rotated' | 'unchanged' | 'not_returned'
+  proactive_refresh_at?: number
+  token_scheme?: string
+  token_uid?: string
+  token_fingerprint?: string
+  ticket_fingerprint?: string
+  token_issued_at?: number
+  token_claims?: TokenClaims
+  ticket_claims?: TokenClaims
+  auth_meta?: Record<string, unknown>
+  trust_checked_at?: number
+  trust_device_count?: number
+  trust_current_device_seen?: boolean
+  trust_last_error?: string
+  ticket_invalid_at?: number
+  ticket_recovery_at?: number
+  ticket_recovery_count?: number
   ticket_retry_at?: number
   has_ticket?: boolean
   device_trusted?: boolean
@@ -158,10 +174,48 @@ export interface ProtocolEnvelope {
   message: string
 }
 
+export interface TokenClaims {
+  iss?: string
+  sub?: string
+  aud?: string | string[]
+  exp?: number
+  iat?: number
+  nbf?: number
+  jti?: string
+  scope?: string | string[]
+  client_id?: string
+  token_type?: string
+  uid?: string
+  userId?: string
+  tenantId?: string
+  userName?: string
+  mobile?: string
+  lifetime_sec?: number
+}
+
+export interface TrustDevice {
+  device_uid?: string
+  device_name?: string
+  device_type?: string
+  device_type_translate?: string
+  device_system?: string
+  device_model?: string
+  client_version?: string
+  recent_login_time?: number | string | null
+  is_current_device?: boolean
+}
+
+export interface TrustDeviceList {
+  current_device_trusted?: boolean
+  device_count?: number
+  devices?: TrustDevice[]
+}
+
 export interface AccountDetailPayload {
   account: CloudAccount
   last_trust_login_at?: string | null
   protocol: ProtocolEnvelope | null
+  trust_devices?: TrustDeviceList | null
 }
 
 export interface MachineCandidate {

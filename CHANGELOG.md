@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- Persist non-secret token/ticket claims and trusted-device observations. Add
+  explicit trusted-device removal with current-device protection, and arm one
+  bounded password recovery only after the provider declares a ticket invalid
+  (DoubleStream cmd=18 included), while keeping SMS/verification un-replayed.
 - Add proactive access-token renewal on the existing keepalive tick. Protocol
   logs show every issued token is rejected at 30.8-31.5 minutes; renew at 25
   minutes (`YD_TOKEN_REFRESH_AFTER_SECS`, default 1500), preserve ticket
