@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- Add proactive access-token renewal on the existing keepalive tick. Protocol
+  logs show every issued token is rejected at 30.8-31.5 minutes; renew at 25
+  minutes (`YD_TOKEN_REFRESH_AFTER_SECS`, default 1500), preserve ticket
+  rotation semantics, keep the old token through transient exchange failures,
+  and expose `proactive_refresh_at` without network I/O or a new timer.
 - Fix inverted CEM `LoginStatusType` wire values (`"0"` = online/login, `"1"` = logout, `"3"` = silent),
   inject full `device.common_params()` on all CEM requests, and call `/login/logout` + DoubleStream disconnect on explicit logout.
 - Bind permanent trusted devices via `/login/trustOrTemporaryDevice` (`isTemporary=0`) after SMS/trust

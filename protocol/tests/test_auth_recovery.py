@@ -69,7 +69,9 @@ class AuthBoundaries(unittest.TestCase):
         self.state.ticket_received_at = 1
         self.transport.post.side_effect = [reply({**DENIED, "message": "token失效 private"}),
                                            reply({**DENIED, "message": "ticket失效 private"})]
-        with patch.object(bridge.time, "time", return_value=100001):
+        # Isolate the reactive 401 path from the proactive age heuristic.
+        with patch.object(bridge.time, "time", return_value=100001), \
+                patch.object(bridge, "_proactive_refresh_due", return_value=False):
             result = self.run_cmd()
         data = result["data"]
         self.assertEqual((data["auth_reason"], data["ticket_result"]), ("token_invalid", "ticket_invalid"))
@@ -272,6 +274,10 @@ class AuthBoundaries(unittest.TestCase):
     def test_rotation_after_backoff_is_reported_once_and_does_not_retry_login(self):
         self.state.last_connect_id = "existing"
         bridge.save_all(self.store, "fixture", self.account, self.device, self.state)
+        # Isolate reactive backoff/rotation from the proactive age heuristic.
+        proactive_off = patch.object(bridge, "_proactive_refresh_due", return_value=False)
+        proactive_off.start()
+        self.addCleanup(proactive_off.stop)
         self.transport.post.side_effect = [reply(DENIED), reply({"errorCode": 429}),
             reply({**OK, "body": {"accessToken": "access-fixture", "accessTicket": "replacement-fixture"}}),
             reply(OK), reply(OK)]

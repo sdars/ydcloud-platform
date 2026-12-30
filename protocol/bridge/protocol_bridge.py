@@ -509,6 +509,24 @@ def _env_int(name: str, default: int, *, low: int, high: int) -> int:
     return max(low, min(high, value))
 
 
+def _require_env_int(name: str, default: int, *, low: int, high: int) -> int:
+    """Like _env_int, but a configured value outside the safe range is rejected.
+
+    For a hard protocol deadline, silently clamping a typo (for example 3600)
+    to the maximum would look healthy while always refreshing after expiry.
+    """
+    raw = os.environ.get(name)
+    if raw is None or not str(raw).strip():
+        return default
+    try:
+        value = int(str(raw).strip())
+    except (TypeError, ValueError):
+        raise ValueError(f"{name} must be an integer") from None
+    if not low <= value <= high:
+        raise ValueError(f"{name} must be between {low} and {high}")
+    return value
+
+
 def _desktop_failure_reason(desktop: Any, status: dict[str, Any] | None) -> str:
     reason = ""
     if isinstance(desktop, dict):
@@ -669,11 +687,94 @@ def cmd_init_account(args: argparse.Namespace) -> None:
 
 TRANSIENT_EXCHANGE = {"rate_limited", "provider_error", "unconfirmed"}
 
+# Measured on this deployment: every successful verifyAccessTicket is followed
+# by a token_invalid 401 at 30.8-31.5 minutes (347 observed rejections over
+# 30 days, no expiresIn field in the issuer response).  Renew five minutes
+# early on the existing keepalive tick so a live desktop never has to absorb
+# a failing request just to discover the expiry.
+DEFAULT_TOKEN_REFRESH_AFTER_SECS = 1500
+
 
 def _waiting_for_exchange(state: SessionState) -> bool:
     """Both initial and subsequent exchanges have the same durable deadline."""
     return bool(not state.auth_required and state.access_ticket and not state.access_token
                 and state.ticket_retry_at > 0 and (state.auth_refresh_pending or state.ticket_fail_streak > 0))
+
+
+def _token_refresh_after_secs() -> int:
+    # A token rejected at 30.8 minutes cannot be refreshed at or beyond that
+    # deadline, so cap the configured value below the measured minimum.
+    return _require_env_int("YD_TOKEN_REFRESH_AFTER_SECS", DEFAULT_TOKEN_REFRESH_AFTER_SECS, low=300, high=1740)
+
+
+def _proactive_refresh_due(state: SessionState, now: float | None = None) -> bool:
+    """Return whether the current access token is old enough to renew early.
+
+    ``token_received_at`` is a local receipt time, not a provider TTL.  It is
+    only used after this deployment has observed a consistent rejection
+    interval.  Unknown legacy timestamps and an outstanding exchange deadline
+    are deliberately left to the reactive 401/backoff path.
+    """
+    current = time.time() if now is None else now
+    received = state.token_received_at
+    if type(received) is not int or received <= 0 or received > int(current) + 60:
+        return False
+    age = max(0.0, current - received)
+    if age < _token_refresh_after_secs():
+        return False
+    return bool(
+        state.access_token
+        and state.access_ticket
+        and not state.auth_required
+        and not state.auth_refresh_pending
+        and state.ticket_retry_at <= current
+    )
+
+
+def _proactive_refresh(store: ConfigStore, client, args: argparse.Namespace, *, now: float | None = None) -> dict[str, Any] | None:
+    """Exchange the ticket early on an existing timer tick; create no new loop.
+
+    A transient failure keeps the still-valid access token and persists the
+    same backoff as the reactive path, so the heartbeat below may still work.
+    An explicit rejection is raised for the caller's normal auth-failure path
+    instead of continuing with an empty credential.
+    """
+    current = time.time() if now is None else now
+    try:
+        due = _proactive_refresh_due(client.state, current)
+    except ValueError:
+        # A misconfigured refresh deadline is a local config error. Do not
+        # exchange on a guess; report it without failing the heartbeat.
+        return {"ok": False, "result": "config_invalid"}
+    if not due:
+        return None
+    try:
+        client.verify_access_ticket()
+    except AuthenticationRequired:
+        store.save_state(args.account_id, client.state)
+        raise
+    except (ProtocolError, RequestException, TimeoutError, ConnectionError):
+        store.save_state(args.account_id, client.state)
+        return _refresh_evidence(client, client.ticket_result or "deferred")
+    result = str(client.ticket_result or "unconfirmed")
+    if result != "renewed":
+        store.save_state(args.account_id, client.state)
+        if result in TRANSIENT_EXCHANGE | {"backoff"}:
+            return _refresh_evidence(client, result)
+        raise AuthenticationRequired("换票被拒绝，请手动确认登录", allow_exchange=False, reason=result)
+    # The new token is confirmed by the next authenticated call on this same
+    # tick; until then no second automatic exchange may replace it.
+    client.state.auth_refresh_pending = True
+    store.save_state(args.account_id, client.state)
+    return {"ok": True, "result": result}
+
+
+def _refresh_evidence(client, result: str) -> dict[str, Any]:
+    evidence: dict[str, Any] = {"ok": False, "result": result}
+    delay = math.ceil(client.state.ticket_retry_at - time.time())
+    if delay > 0:
+        evidence["retry_after"] = delay
+    return evidence
 
 
 def _deferred_exchange(client, *, wait: int = 0, evidence: dict | None = None) -> bool:
@@ -980,7 +1081,7 @@ def cmd_operate(args: argparse.Namespace) -> None:
 def cmd_status(args: argparse.Namespace) -> None:
     # A dashboard refresh must never perform a network operation or rewrite
     # account state. Login and tick commands already own state transitions.
-    store = ConfigStore(args.runtime, readonly=True)
+    store = ConfigStore(args.runtime, create=False)
     account, device, state = store.load_runtime(args.account_id)
     info = {
         "account": account.__dict__ if hasattr(account, "__dict__") else account,
@@ -1000,6 +1101,9 @@ def cmd_status(args: argparse.Namespace) -> None:
             "double_stream_ok": bool(state.double_stream_ok),
             "double_stream_last_ok_at": float(state.double_stream_last_ok_at or 0.0),
             "double_stream_last_event": str(state.double_stream_last_event or ""),
+            # Next renewal time from persisted receipt time only; no network I/O.
+            **({"proactive_refresh_at": state.token_received_at + _token_refresh_after_secs()}
+               if state.access_token and state.access_ticket and state.token_received_at > 0 else {}),
             "mobile": state.mobile,
             "server_login_uid": state.server_login_uid,
             "last_connect_id": state.last_connect_id,
@@ -1143,7 +1247,7 @@ def cmd_keepalive_tick(args: argparse.Namespace) -> None:
     gateway = None
 
     if mode == "login_only":
-        _keepalive_login_only(store, client, account, device, state, transport, args)
+        _keepalive_login_only(store, client, account, device, state, transport, args, now=time.time())
         return
 
     def pre_connect():
@@ -1232,6 +1336,10 @@ def cmd_keepalive_tick(args: argparse.Namespace) -> None:
             # The deferred path has no interactive discovery step. Never
             # register an empty target or select a different desktop on its own.
             raise DesktopUnavailable("machine_missing", "请先发现并选择云桌面")
+        # Exchange before the first authenticated request: an aged token must
+        # not make getDeviceInfo absorb the 401.  Transient failures keep the
+        # old token and do not block this tick.
+        proactive = _proactive_refresh(store, client, args, now=now)
         release_info: dict[str, Any] = {}
         if not live_before and account.machine_id:
             # Check authorization before changing any prior registration. Reuse
@@ -1283,6 +1391,7 @@ def cmd_keepalive_tick(args: argparse.Namespace) -> None:
                 out(True, {
                     "mode": mode,
                     "action": "heartbeat",
+                    **({"proactive_refresh": proactive} if proactive else {}),
                     **_ticket_evidence(client),
                     **({"double_stream": ds_info} if ds_info else {}),
                     "connect_id": client.state.last_connect_id,
@@ -1326,6 +1435,7 @@ def cmd_keepalive_tick(args: argparse.Namespace) -> None:
             out(True, {
                 "mode": mode,
                 "action": "connect_hold",
+                **({"proactive_refresh": proactive} if proactive else {}),
                 **_ticket_evidence(client),
                 "connect_id": result.connect_id,
                 "desktop": ds,
@@ -1447,6 +1557,8 @@ def _keepalive_login_only(
     state: SessionState,
     transport,
     args: argparse.Namespace,
+    *,
+    now: float | None = None,
 ) -> None:
     """Maintain CEM login session and DoubleStream ticket channel without connecting a cloud desktop."""
     try:
@@ -1465,6 +1577,9 @@ def _keepalive_login_only(
             return
 
         _require_session(store, client, args)
+        # Renew before the measured expiry on this same tick, before the
+        # first authenticated request of the cycle.
+        proactive = _proactive_refresh(store, client, args, now=now)
         if not state.server_login_uid:
             client.record_device_info()
 
@@ -1493,6 +1608,7 @@ def _keepalive_login_only(
             "device_trusted": bool(state.device_trusted),
             "session_interval_sec": int(state.session_interval_sec or 0),
             **({"double_stream": ds_info} if ds_info else {}),
+            **({"proactive_refresh": proactive} if proactive else {}),
             **_ticket_evidence(client),
             **_credential_ages(state),
             **({"warning": warning} if warning else {}),

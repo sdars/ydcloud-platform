@@ -198,6 +198,12 @@ class DoubleStreamProtocolTests(unittest.TestCase):
 
         with _MockDoubleStreamServer(self.keys, disc_handler) as srv:
             ok = DoubleStreamClient(self.keys, "127.0.0.1", srv.port, timeout=2.0).disconnect("ticket-abc", "dev-uid-1")
+            # The server thread records the frame after accept/read; do not
+            # turn that scheduling gap into a flaky assertion.
+            for _ in range(100):
+                if srv.received:
+                    break
+                time.sleep(0.01)
         self.assertTrue(ok)
         self.assertEqual([cmd for cmd, _ in srv.received], [CMD_DISCONNECT_REQ])
 
@@ -385,6 +391,71 @@ class LoginKeepaliveAndTrustTests(unittest.TestCase):
         self.assertTrue(confirmed["ok"])
         self.assertEqual(confirmed["data"]["action"], "login_heartbeat")
         self.assertFalse(self.state.auth_refresh_pending)
+
+    def test_aged_access_token_is_renewed_proactively_on_the_existing_tick(self) -> None:
+        self.state.server_login_uid = "srv-1"
+        self.state.token_received_at = int(time.time()) - bridge.DEFAULT_TOKEN_REFRESH_AFTER_SECS - 1
+        self.transport.post.side_effect = [
+            _reply({**OK, "body": {"accessToken": "fresh-tok", "accessTicket": "rotated-tkt"}}),
+            _reply(OK),
+        ]
+        renewed = self.run_cmd()
+        self.assertTrue(renewed["ok"])
+        self.assertEqual(renewed["data"]["action"], "login_heartbeat")
+        self.assertEqual(renewed["data"]["proactive_refresh"], {"ok": True, "result": "renewed"})
+        self.assertEqual(self.state.access_token, "fresh-tok")
+        self.assertEqual(self.state.access_ticket, "rotated-tkt")
+        self.assertFalse(self.state.auth_refresh_pending)
+        self.assertEqual(self.paths, [service.VERIFY_ACCESS_TICKET_PATH, builders.UPDATE_SESSION_STATUS_PATH])
+
+    def test_proactive_rejection_reaches_the_normal_auth_failure_path(self) -> None:
+        self.state.server_login_uid = "srv-1"
+        self.state.token_received_at = int(time.time()) - bridge.DEFAULT_TOKEN_REFRESH_AFTER_SECS - 1
+        self.transport.post.side_effect = [
+            _reply({**DENIED, "message": "ticket失效 private"}),
+            _reply({**DENIED, "message": "token失效 private"}),
+        ]
+        rejected = self.run_cmd()
+        self.assertFalse(rejected["ok"])
+        self.assertEqual(rejected["data"]["action"], "auth_required")
+        self.assertEqual(rejected["data"]["ticket_result"], "ticket_invalid")
+        self.assertNotIn("private", str(rejected))
+        self.assertTrue(self.state.auth_required)
+        self.assertFalse(self.state.access_token or self.state.access_ticket)
+        self.assertEqual(self.paths, [service.VERIFY_ACCESS_TICKET_PATH])
+
+    def test_proactive_deadline_rejects_unsafe_configuration(self) -> None:
+        self.state.token_received_at = int(time.time()) - bridge.DEFAULT_TOKEN_REFRESH_AFTER_SECS - 1
+        for invalid in ("3600", "not-a-number"):
+            with self.subTest(value=invalid), patch.dict(os.environ, {"YD_TOKEN_REFRESH_AFTER_SECS": invalid}):
+                with self.assertRaises(ValueError):
+                    bridge._proactive_refresh_due(self.state)
+        with patch.dict(os.environ, {"YD_TOKEN_REFRESH_AFTER_SECS": "1200"}):
+            self.assertTrue(bridge._proactive_refresh_due(self.state))
+
+    def test_proactive_exchange_outage_keeps_old_token_and_heartbeat(self) -> None:
+        self.state.server_login_uid = "srv-1"
+        self.state.token_received_at = int(time.time()) - bridge.DEFAULT_TOKEN_REFRESH_AFTER_SECS - 1
+        self.transport.post.side_effect = [
+            _reply({"errorCode": "429"}),
+            _reply(OK),
+        ]
+        renewed = self.run_cmd()
+        self.assertTrue(renewed["ok"])
+        self.assertEqual(renewed["data"]["proactive_refresh"]["ok"], False)
+        self.assertEqual(renewed["data"]["proactive_refresh"]["result"], "rate_limited")
+        self.assertGreater(self.state.ticket_retry_at, 0)
+        self.assertEqual(self.state.access_token, "tok-1")
+        self.assertEqual(self.paths, [service.VERIFY_ACCESS_TICKET_PATH, builders.UPDATE_SESSION_STATUS_PATH])
+
+    def test_status_exposes_next_renewal_without_network_io(self) -> None:
+        self.state.token_received_at = int(time.time()) - 60
+        self.store.save_state("acct1", self.state)
+        status = self.run_cmd(bridge.cmd_status)["data"]["state"]
+        self.assertEqual(status["proactive_refresh_at"],
+                         self.state.token_received_at + bridge.DEFAULT_TOKEN_REFRESH_AFTER_SECS)
+        self.transport.post.assert_not_called()
+        self.assertEqual(self.store.load_state("acct1").token_received_at, self.state.token_received_at)
 
     def test_negative_login_report_keeps_the_old_timestamp_and_pending_confirmation(self) -> None:
         self.state.server_login_uid = "fixture"

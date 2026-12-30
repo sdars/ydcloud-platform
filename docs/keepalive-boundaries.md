@@ -139,6 +139,24 @@ TypeError: Object of type bytes is not JSON serializable
   运行 `scripts/protocol-healthcheck.py` 可逐项检查所有启用账号，缺文件视为未就绪，
   已禁用账号的旧文件不参与统计。守护不保证云端永不撤销授权、关机或中断网络。
 
+## 访问凭据主动刷新（2026-12-30）
+
+- 线上协议日志统计：3480 次 `verifyAccessTicket` 成功签发后，347 次可观测的
+  `token_invalid` 401 全部落在签发后 **30.8–31.5 分钟**。服务端没有下发
+  `expiresIn`/`expireTime`，但拒绝间隔高度稳定，可作为本部署的实测寿命，而不是
+  猜测的固定 TTL。
+- 现有 `verifyAccessTicket` 只换 `accessToken`，响应通常不回传 `accessTicket`
+  （`ticket_rotation=not_returned`）。因此主动刷新只替换访问凭据，不重置票据
+  取得时间，也不新增轮询：复用现有 keepalive tick，在 `token_received_at` 达到
+  `YD_TOKEN_REFRESH_AFTER_SECS`（默认 **1500 秒**，即提前约 5 分钟；上限 1740 秒，保证早于实测 30.8 分钟的下限）时先换票，
+  再做本轮首次已认证请求。
+- 换票超时/429/5xx 保留旧 token 与票据，写入既有退避 deadline，本轮心跳照常
+  执行；换票被明确拒绝时进入正常 `auth_required` 暂停路径，不用旧 token 继续
+  请求。新 token 必须由同一轮后续心跳确认，确认前不会再次主动换票。
+- 该策略只作用于已有 `accessToken`/`accessTicket` 且不在 `auth_refresh_pending`
+  或退避中的会话；没有本地签发时间的旧状态继续走 reactive 401 路径。状态接口
+  只读暴露 `proactive_refresh_at`，不发起网络请求。
+
 ## 凭据失效与换票的诊断边界
 
 1. `updateSessionStatus` 是连接状态上报，不是续签接口。`verifyAccessTicket` 以已有登录票据
