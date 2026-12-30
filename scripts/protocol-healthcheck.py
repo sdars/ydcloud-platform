@@ -6,6 +6,7 @@ from __future__ import annotations
 import argparse
 from contextlib import closing
 import json
+import math
 import os
 import sqlite3
 import time
@@ -29,6 +30,7 @@ def _checks(
     mode: str = "persistent",
     min_uptime: int,
     max_status_age: int,
+    interval_seconds: int = 30,
 ) -> tuple[dict[str, Any], list[str]]:
     holder_dir = account_dir / "desktop_holder"
     status_file = holder_dir / "status.json"
@@ -37,12 +39,13 @@ def _checks(
     status = metadata.get("status") if isinstance(metadata.get("status"), dict) else {}
     state = _load_json(state_file)
     if mode == "login_only":
-        hb_at = float(state.get("last_login_heartbeat_at") or 0.0)
+        hb_at = state.get("last_login_heartbeat_at")
         now = time.time()
-        hb_age = max(0.0, now - hb_at) if hb_at else None
+        hb_age = (now - hb_at if type(hb_at) in (int, float) and math.isfinite(hb_at) and hb_at > 0 else None)
+        token = state.get("access_token")
         report = {
             "mode": "login_only",
-            "has_token": bool(state.get("access_token") and not state.get("auth_required")),
+            "has_token": bool(isinstance(token, str) and token.strip() and not state.get("auth_required")),
             "has_ticket": bool(state.get("access_ticket") and not state.get("auth_required")),
             "device_trusted": bool(state.get("device_trusted")),
             "double_stream_ok": bool(state.get("double_stream_ok")),
@@ -50,10 +53,14 @@ def _checks(
             "login_heartbeat_age_sec": round(hb_age, 1) if hb_age is not None else None,
         }
         failures: list[str] = []
-        if state.get("auth_required") or not state.get("access_token"):
+        if not report["has_token"]:
             failures.append("login required or unavailable")
+        if state.get("auth_refresh_pending"):
+            failures.append("login confirmation pending")
         if hb_age is None:
             failures.append("no confirmed login heartbeat recorded")
+        elif not -1 <= hb_age <= max(60, interval_seconds * 2):
+            failures.append("login heartbeat is stale or in the future")
         return report, failures
     now = time.time()
     updated_at = float(metadata.get("updated_at") or 0.0)
@@ -119,15 +126,17 @@ def _enabled_accounts(data_dir: Path):
         ).fetchall()
 
 
-def _enabled_account_modes(data_dir: Path) -> dict[str, str]:
+def _enabled_account_settings(data_dir: Path) -> dict[str, tuple[str, int]]:
     uri = (data_dir / "platform.db").resolve().as_uri() + "?mode=ro"
     with closing(sqlite3.connect(uri, uri=True, timeout=2)) as db:
         cols = {row[1] for row in db.execute("PRAGMA table_info(cloud_accounts)").fetchall()}
         if "mode" not in cols:
             return {}
+        query = ("SELECT id, mode, interval_seconds FROM cloud_accounts WHERE enabled=1"
+                 if "interval_seconds" in cols else "SELECT id, mode, 30 FROM cloud_accounts WHERE enabled=1")
         return {
-            str(row[0]): str(row[1] or "persistent")
-            for row in db.execute("SELECT id, mode FROM cloud_accounts WHERE enabled=1").fetchall()
+            str(row[0]): (str(row[1] or "persistent"), row[2] if isinstance(row[2], int) else 30)
+            for row in db.execute(query)
         }
 
 
@@ -155,20 +164,28 @@ def main() -> int:
     data_dir = Path(args.data_dir)
     try:
         accounts = _enabled_accounts(data_dir)
-        modes = _enabled_account_modes(data_dir)
+        settings = _enabled_account_settings(data_dir)
     except sqlite3.Error:
         accounts = []
-        modes = {}
+        settings = {}
         result["failures"].append("cannot read enabled accounts")
     active = len(accounts)
     for index, (account_id, account_status) in enumerate(accounts, 1):
-        account_mode = modes.get(account_id, "persistent")
+        account_mode, interval = settings.get(account_id, ("persistent", 30))
         root = data_dir / "runtimes" / account_id
         try:
-            report, failures = _checks(root, mode=account_mode, min_uptime=args.min_uptime, max_status_age=args.max_status_age)
+            report, failures = _checks(root, mode=account_mode, min_uptime=args.min_uptime,
+                                       max_status_age=args.max_status_age, interval_seconds=interval)
         except (ValueError, TypeError, OverflowError):
             report, failures = {}, ["invalid holder metadata"]
         report["account_status"] = account_status
+        if account_status == "gateway_unavailable":
+            if report.get("desktop_last_failure_kind") == "gateway_config_invalid":
+                failures.append("invalid desktop gateway override; check the host and port pair")
+            elif report.get("desktop_last_failure_kind") == "gateway_not_listening":
+                failures.append("configured local desktop gateway was not listening at the last check")
+            else:
+                failures.append("desktop gateway request not confirmed")
         expected_statuses = {"login_online"} if account_mode == "login_only" else {"online", "connected", "heartbeat_ok"}
         if account_status not in expected_statuses:
             failures.append(f"account status: {account_status}")

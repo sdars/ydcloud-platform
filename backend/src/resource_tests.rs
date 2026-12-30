@@ -374,7 +374,10 @@ fn a_new_verification_cannot_succeed_from_an_old_token_or_an_empty_success() {
     }
     let challenge = bridge_result(true, json!({"has_token":true,"need_trust":true}));
     assert_eq!(login_status(&challenge, "password_login"), "need_trust");
-    assert_eq!(tick_status(&bridge_result(true, json!({"action":"connect_hold"}))), "online");
+    assert_eq!(tick_status(&bridge_result(true, json!({"action":"connect_hold","control_ok":true}))), "online");
+    for action in ["connect_hold", "heartbeat", "login_heartbeat"] {
+        assert_eq!(tick_status(&bridge_result(true, json!({"action":action}))), "control_error");
+    }
     assert_eq!(tick_status(&bridge_result(true, json!({"action":"heartbeat","control_ok":false}))), "control_error");
 }
 
@@ -494,12 +497,48 @@ async fn control_plane_errors_do_not_reset_backoff_just_because_the_holder_is_li
     for failures in 1..=5 {
         let row = run_and_schedule(s, &a, &mut schedule).await.unwrap();
         assert_eq!(row.status, "control_error");
+        assert!(row.last_ok_at.is_none());
+        assert!(!s.db.list_job_logs(None, Some(&a.id), 1).unwrap()[0].ok);
         assert_eq!(schedule[&a.id].failures, failures);
     }
     assert!(schedule[&a.id].at > Instant::now() + Duration::from_secs(75));
     fs::remove_file(f.root.join("reply")).unwrap();
     run_and_schedule(s, &a, &mut schedule).await.unwrap();
     assert_eq!(schedule[&a.id].failures, 0);
+    assert_eq!(f.lines("starts").len(), 1);
+    s.bridge.shutdown().await;
+}
+
+#[tokio::test]
+async fn gateway_outage_keeps_diagnostics_and_deadline_after_account_only_actions() {
+    let f = Fixture::new();
+    let a = f.account();
+    let s = &f.state;
+    let mut headers = HeaderMap::new();
+    let session = s.db.create_session(&a.tenant_id, 1, false).unwrap();
+    headers.insert("x-session-token", session.parse().unwrap());
+    let outage = json!({"ok":false, "message":"gateway offline", "data":{
+        "action":"gateway_unavailable", "retry_after":300, "power_state":"unknown", "control_ok":false
+    }});
+    fs::write(f.root.join("reply"), format!("{outage}\n")).unwrap();
+    let now = Instant::now();
+    let deadline = run_due_accounts(s).await.unwrap().unwrap();
+    assert!(deadline >= now + Duration::from_secs(300));
+    assert_eq!(s.db.dashboard_stats(None).unwrap()["error_accounts"], 1);
+    assert!(!s.db.desktops_ready().unwrap());
+    assert_eq!(f.lines("requests").len(), 1);
+    for confirmed in [false, true] {
+        let reply = json!({"ok":true,"data":{"action":"session_refreshed", "control_ok":confirmed,"has_token":true}});
+        fs::write(f.root.join("reply"), format!("{reply}\n")).unwrap();
+        let r = api_refresh_session(State(s.clone()), headers.clone(), Path(a.id.clone())).await;
+        assert_eq!(r.status(), if confirmed { StatusCode::OK } else { StatusCode::BAD_GATEWAY });
+        let row = s.db.get_cloud_account(&a.id).unwrap().unwrap();
+        assert_eq!(row.status, "gateway_unavailable");
+        assert_eq!(row.last_error.as_deref(), Some("gateway offline"));
+        assert!(row.last_ok_at.is_none());
+        assert_eq!(run_due_accounts(s).await.unwrap(), Some(deadline));
+    }
+    assert_eq!(f.lines("requests").len(), 3);
     assert_eq!(f.lines("starts").len(), 1);
     s.bridge.shutdown().await;
 }
@@ -904,16 +943,23 @@ fn login_only_mode_readiness_log_collapsing_and_recovery_eligibility() {
     // Without state file containing access_token, login_only is not ready.
     assert!(!db.desktops_ready().unwrap());
 
-    // With valid access_token and auth_required=false, login_only is ready without desktop_holder.
+    // Stored credentials alone do not prove a recent successful status report.
     let state_dir = db.account_runtime_dir(&a.id).join("state");
     fs::create_dir_all(&state_dir).unwrap();
-    fs::write(state_dir.join(format!("{}.json", a.id)),
-        r#"{"access_token":"tok-live","auth_required":false}"#).unwrap();
+    let path = state_dir.join(format!("{}.json", a.id));
+    let timestamp = Utc::now().timestamp();
+    for (stamp, pending) in [(0, false), (timestamp - 121, false), (timestamp + 60, false), (timestamp, true)] {
+        fs::write(&path, json!({"access_token":"tok-live", "auth_required":false,
+            "last_login_heartbeat_at":stamp,"auth_refresh_pending":pending}).to_string()).unwrap();
+        assert!(!db.desktops_ready().unwrap());
+    }
+    fs::write(&path, json!({"access_token":"tok-live","auth_required":false,
+        "last_login_heartbeat_at":timestamp}).to_string()).unwrap();
     assert!(db.desktops_ready().unwrap());
 
     // If auth_required flips true, readiness becomes false immediately.
-    fs::write(state_dir.join(format!("{}.json", a.id)),
-        r#"{"access_token":"tok-live","auth_required":true}"#).unwrap();
+    fs::write(&path, json!({"access_token":"tok-live","auth_required":true,
+        "last_login_heartbeat_at":timestamp}).to_string()).unwrap();
     assert!(!db.desktops_ready().unwrap());
 
     // tick_status maps login_heartbeat -> login_online.

@@ -18,7 +18,7 @@ from .offline_transport import DryRunTransport
 from .real_transport import CemHttpTransport
 from .redaction import redact
 from .scheduler import CloudPcRunner
-from .service import (AuthenticationRequired, CloudPcProtocolClient, ProtocolError, check_desktop_ready,
+from .service import (AuthenticationRequired, CloudPcProtocolClient, ProtocolError, acknowledged, check_desktop_ready,
                       is_ok, require_authorized, selected_machine)
 from .coverage import audit as protocol_audit
 from .desktop_session import (
@@ -752,7 +752,7 @@ def main() -> None:
         store.save_state(args.account_id, state)
         require_authorized(keepalive_resp)
         print_json({
-            "ok": bool(result.connected and is_ok(keepalive_resp)),
+            "ok": bool(result.connected and acknowledged(keepalive_resp)),
             "adbDependency": False,
             "polls": polls,
             "desktopStatus": status_resp,

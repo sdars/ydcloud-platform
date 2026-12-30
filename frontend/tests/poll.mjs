@@ -5,7 +5,7 @@ import { useFormatters } from '../composables/useFormatters.ts'
 import { changeSession, sessionGeneration, sessionRejected, noteInteraction, takeActivityHint } from '../lib/consoleSession.ts'
 
 const fmt = useFormatters()
-for (const status of ['power_unconfirmed', 'ticket_pending', 'auth_expired', 'auth_required', 'need_trust', 'need_sms', 'powered_off', 'machine_missing', 'control_error']) {
+for (const status of ['gateway_unavailable', 'power_unconfirmed', 'ticket_pending', 'auth_expired', 'auth_required', 'need_trust', 'need_sms', 'powered_off', 'machine_missing', 'control_error']) {
   assert.equal(fmt.accountAttention({ status }), true)
   assert.equal(fmt.accountOnline({ status, enabled: true }), false)
   assert.notEqual(fmt.statusMeta(status).label, status)
@@ -36,6 +36,16 @@ assert.equal(fmt.actionLabel('recover_login'), '守护恢复登录')
 assert.equal(fmt.actionLabel('auto_power_on'), '自动开机设置')
 assert.equal(fmt.accountOnline({ status: 'power_starting', enabled: true }), false)
 assert.equal(fmt.loginPaused('power_unconfirmed'), false)
+assert.equal(fmt.loginPaused('gateway_unavailable'), false)
+assert.equal(fmt.cloudLoginState('gateway_unavailable', { has_token: true }), '已取得登录凭据')
+assert.deepEqual(fmt.detailRows({ failure_kind: 'gateway_config_invalid' }), [{ label: '网关故障', value: '网关配置无效' }])
+assert.deepEqual(fmt.detailRows({ failure_kind: 'gateway_not_listening' }), [{ label: '网关故障', value: '本机端口未监听' }])
+assert.deepEqual(fmt.detailRows({ failure_kind: 'private' }), [])
+assert.equal(fmt.refreshOutcome('ticket_pending'), 'pending')
+assert.equal(fmt.refreshOutcome('login_online', { has_token: true, control_ok: true }), 'confirmed')
+for (const result of [undefined, { has_token: true }, { control_ok: true }, { has_token: true, control_ok: false }]) {
+  assert.equal(fmt.refreshOutcome('login_online', result), 'unconfirmed')
+}
 const evidence = fmt.detailRows({ last_close_kind: 'peer_closed', last_close_at: 1797393869 })
 assert.equal(evidence[0].value, '对端关闭 TLS 连接')
 assert.equal(evidence[1].value, fmt.formatDate(1797393869000))

@@ -1182,10 +1182,11 @@ async fn api_refresh_session(State(state): State<AppState>, headers: HeaderMap, 
     match state.bridge.refresh_session(&runtime, &account).await {
         Ok(res) => {
             let now = Utc::now().to_rfc3339();
-            let _ = state.db.add_job_log(&account.tenant_id, &account.id, "refresh_session", res.ok, &res.message, res.data.clone());
-            if res.ok {
+            let confirmed = res.ok && res.data["control_ok"] == true && res.data["has_token"] == true;
+            let _ = state.db.add_job_log(&account.tenant_id, &account.id, "refresh_session", confirmed, &res.message, res.data.clone());
+            if confirmed {
                 let next_status = if account.mode == "login_only" {
-                    Some(if res.data["control_ok"] == false { "control_error" } else { "login_online" })
+                    Some("login_online")
                 } else if matches!(account.status.as_str(), "ticket_pending" | "auth_renewed") {
                     Some("logged_in")
                 } else {
@@ -1193,10 +1194,13 @@ async fn api_refresh_session(State(state): State<AppState>, headers: HeaderMap, 
                 };
                 match state.db.update_cloud_account(
                     &account.id, None, None, None, None, None, None, None, None, None,
-                    next_status, Some(None), Some(Some(now.as_str())), Some(Some(now.as_str())), None,
+                    // An account-only confirmation cannot repair a gateway error
+                    // or move the desktop's last successful tick forward.
+                    next_status, next_status.map(|_| None),
+                    (account.mode == "login_only").then_some(Some(now.as_str())), Some(Some(now.as_str())), None,
                 ) {
                     Ok(updated) => {
-                        if next_status.is_some() {
+                        if next_status.is_some() && !schedule.contains_key(&updated.id) {
                             wake_account(&state, &mut schedule, &updated.id);
                         }
                         ok_msg(json!({"account": updated, "result": res.data}), res.message).into_response()
@@ -1219,6 +1223,13 @@ async fn api_refresh_session(State(state): State<AppState>, headers: HeaderMap, 
                         Some("auth_required"), Some(Some(res.message.as_str())), None, Some(Some(now.as_str())), None,
                     );
                     schedule.remove(&account.id);
+                } else if (res.ok || res.data["action"] == "control_error") && !account.awaiting_login()
+                    && (account.mode == "login_only" || matches!(account.status.as_str(), "online" | "connected" | "heartbeat_ok")) {
+                    // Do not wake the scheduler or overwrite last_ok_at on a partial result.
+                    let _ = state.db.update_cloud_account(
+                        &account.id, None, None, None, None, None, None, None, None, None,
+                        Some("control_error"), Some(Some(res.message.as_str())), None, Some(Some(now.as_str())), None,
+                    );
                 }
                 err(StatusCode::BAD_GATEWAY, res.message)
             }
@@ -1410,6 +1421,7 @@ fn tick_status(res: &BridgeResult) -> &'static str {
     match (res.ok, action) {
         (false, "ticket_pending") if pending_exchange_delay(res).is_some() => "ticket_pending",
         (_, "ticket_pending" | "auth_required") => "auth_required",
+        (true, "heartbeat" | "connect_hold" | "login_heartbeat") if res.data["control_ok"] != true => "control_error",
         (true, _) if res.data["control_ok"] == false => "control_error",
         (true, "login_heartbeat") => "login_online",
         (true, "heartbeat" | "connect_hold") => "online",
@@ -1421,6 +1433,7 @@ fn tick_status(res: &BridgeResult) -> &'static str {
         (false, "power_starting") => "power_starting",
         (false, "power_stopping") => "power_stopping",
         (false, "power_unconfirmed") => "power_unconfirmed",
+        (false, "gateway_unavailable") => "gateway_unavailable",
         (false, "settling") => "settling",
         (false, "control_error") => "control_error",
         (false, "machine_missing") => "machine_missing",
@@ -1509,7 +1522,7 @@ async fn run_keepalive_once(
         &account.tenant_id,
         &account.id,
         "keepalive",
-        ok,
+        ok && status != "control_error",
         if display_message.is_empty() { status } else { &display_message },
         res.data,
     );

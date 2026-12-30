@@ -20,6 +20,7 @@ sys.path[:0] = [str(ROOT), str(ROOT / "bridge")]
 
 import protocol_bridge as bridge
 from ydcloudpc import builders, service
+from ydcloudpc.csap import CsapTarget
 from ydcloudpc.models import AccountConfig, DeviceProfile, SessionState
 from ydcloudpc.real_transport import CemHttpTransport
 from ydcloudpc.scheduler import CloudPcRunner, RunnerProtocolError
@@ -135,6 +136,74 @@ class AuthBoundaries(unittest.TestCase):
             self.assertEqual(self.run_cmd()["data"]["action"], "auth_required")
         self.assertEqual(self.state.ticket_retry_at, 0)
         self.assertEqual(self.paths, [service.GET_DEVICE_INFO_PATH] + [service.VERIFY_ACCESS_TICKET_PATH] * 4)
+
+    def test_negative_status_ack_never_confirms_login_or_marks_report_healthy(self):
+        self.state.last_connect_id = "active"
+        self.state.auth_refresh_pending = True
+        self.state.power_target = "bound"
+        self.state.power_result = "accepted"
+        self.state.last_login_heartbeat_at = 123
+        for negative in ({"success": False}, {"body": {"success": False}},
+                         {"body": False}, {"body": {"state": "FAILED"}}):
+            with self.subTest(negative=negative):
+                self.transport.reset_mock()
+                self.transport.post.return_value = reply({**OK, **negative, "message": "private"})
+                result = self.run_cmd(desktop=READY)
+                self.assertTrue(result["ok"])  # holder only; the report failed
+                self.assertFalse(result["data"]["control_ok"])
+                self.assertTrue(self.store.load_state("fixture").auth_refresh_pending)
+                self.assertEqual(self.state.last_login_heartbeat_at, 123)
+                self.assertEqual(self.state.power_result, "accepted")
+                self.assertNotIn("private", result["data"]["warning"])
+                self.assertEqual(self.state.last_connect_id, "active")
+                self.assertEqual(self.paths, [builders.UPDATE_SESSION_STATUS_PATH])
+        self.transport.post.return_value = reply(OK)
+        self.assertTrue(self.run_cmd(desktop=READY)["data"]["control_ok"])
+        self.assertFalse(self.state.auth_refresh_pending)
+        self.assertGreater(self.state.last_login_heartbeat_at, 123)
+        self.assertEqual(self.state.power_result, "")
+
+    def test_registration_and_resource_discovery_reject_negative_payloads(self):
+        self.transport.post.return_value = reply({**OK, "body": {"success": False, "machineId": "bound",
+                                                "loginUid": "fake", "connectId": "fake"}})
+        for operation in (self.client.record_device_info, self.client.machine_connect, self.client.discover_machines):
+            with self.assertRaises(service.ProtocolError):
+                operation()
+        self.assertFalse(self.state.server_login_uid or self.state.last_connect_id)
+        self.state.auth_refresh_pending = True
+        with patch.object(CloudPcRunner, "connect_once") as start:
+            self.assertEqual(self.run_cmd()["data"]["action"], "control_error")
+            start.assert_not_called()
+        self.assertTrue(self.store.load_state("fixture").auth_refresh_pending)
+
+    def test_negative_status_ack_is_logged_without_the_payload(self):
+        env = bridge.CemEnvironment.from_json({"access_key": "fixture", "signature_secret": "fixture"})
+        logs = self.root / "reports"
+        http = CemHttpTransport(env, log_dir=logs, retries=0)
+        self.addCleanup(http.session.close)
+        call = Mock(status_code=200, headers={})
+        call.json.side_effect = [OK, {**OK, "body": {"success": False, "message": "private"}}]
+        with patch.object(http.session, "post", return_value=call):
+            for _ in range(2):
+                http.post(builders.UPDATE_SESSION_STATUS_PATH, {"sample": "private"}, encrypt=False)
+        records = [json.loads(p.read_text()) for p in logs.glob("*.json")]
+        self.assertEqual(len(records), 1)
+        self.assertFalse(records[0]["ok"])
+        self.assertTrue(records[0]["ackRejected"])
+        self.assertNotIn("private", str(records))
+
+    def test_negative_release_ack_cannot_be_mistaken_for_a_clean_release(self):
+        self.state.last_connect_id = "pending"
+        self.transport.post.return_value = reply({**OK, "body": {"success": False}})
+        with patch.object(bridge, "stop_desktop_session", return_value={"ok": True}):
+            result = self.run_cmd(bridge.cmd_stop_session)
+        self.assertFalse(result["data"]["release_ok"])
+        self.assertEqual(self.store.load_state("fixture").last_connect_id, "pending")
+        runner = CloudPcRunner(self.transport, self.account, self.state, self.device)
+        with self.assertRaises(service.ProtocolError):
+            runner.disconnect_once()
+        self.assertEqual(self.state.last_connect_id, "pending")
+        self.assertEqual(self.paths, [builders.UPDATE_SESSION_STATUS_PATH] * 2)
 
     def test_ack_throttling_does_not_retry_in_worker_or_release_live_registration(self):
         self.state.last_connect_id = "active"
@@ -599,6 +668,141 @@ class AuthBoundaries(unittest.TestCase):
         return {"machineId": "bound", "instanceId": "one", "resourceStatus": "shutdown",
                 "machineStatus": "shutdown", "resourceStatusCn": "已关机"}
 
+    def test_gateway_is_optional_and_the_same_override_is_used_for_both_stages(self):
+        target = CsapTarget("bound", cag_addr="gateway.invalid", cag_port=12001)
+        result = SimpleNamespace(native_parsed_args=None, parsed_args={
+            "options": {"--ag-ip": "desktop.invalid", "--ag-port": "12002"},
+        })
+        for host, port, expected_fetch, expected_desktop in (
+            ("", "", ("gateway.invalid", 12001), ("desktop.invalid", 12002)),
+            ("127.0.0.1", "19876", ("127.0.0.1", 19876), ("127.0.0.1", 19876)),
+            ("[::1]", "19877", ("::1", 19877), ("::1", 19877)),
+        ):
+            with self.subTest(host=host), patch.dict("os.environ", {"YD_CAG_HOST": host, "YD_CAG_PORT": port}), patch.object(
+                bridge, "local_gateway_listening", return_value=True
+            ) as check, patch.object(bridge, "extract_csap_targets", return_value=[target]), patch.object(
+                bridge, "fetch_connect_str", return_value=result
+            ) as fetch, patch.object(bridge, "start_desktop_session", return_value={"ok": False}) as start:
+                self.state.desktop_retry_at = 0
+                self.transport.post.side_effect = [reply({**OK, "body": [{"machineId": "bound"}]}), reply(OK), reply(OK)]
+                self.run_cmd()
+                if host:
+                    check.assert_called_once_with(expected_fetch[0], port)
+                else:
+                    check.assert_not_called()
+                fetch.assert_called_once()
+                self.assertEqual(fetch.call_args.kwargs["retries"], 0)
+                remote = fetch.call_args.args[0]
+                self.assertEqual((remote.cag_addr, remote.cag_port), expected_fetch)
+                start.assert_called_once()
+                params = start.call_args.args[1]
+                self.assertEqual((params["ag_ip"], params["ag_port"]), expected_desktop)
+                self.assertEqual((target.cag_addr, target.cag_port), ("gateway.invalid", 12001))
+
+    def test_invalid_overrides_block_network_and_power_without_leaking_configuration(self):
+        self.set_boot_policy()
+        self.state.last_connect_id = "existing"
+        self.state.auth_refresh_pending = True
+        cases = [("", "18899"), ("localhost", ""), ("localhost", "0"), ("localhost", "65536"),
+                 ("localhost", "1_234"), ("127.0.0.1", "55088"), ("[::1]", "55088"),
+                 ("::ffff:127.0.0.1", "55088"), ("localhost.", "55088"), ("0.0.0.0", "18899"),
+                 ("https://private.invalid", "1234"), ("private@localhost", "1234"), ("host:port", "1234")]
+        for host, port in cases:
+            with self.subTest(host=host, port=port), patch.dict("os.environ", {
+                "YD_CAG_HOST": host, "YD_CAG_PORT": port, "PORT": "55088",
+            }), patch.object(bridge, "local_gateway_listening") as check:
+                self.state.desktop_retry_at = 0
+                res = self.run_cmd()
+                self.assertFalse(res["ok"])
+                self.assertEqual(res["data"]["failure_kind"], "gateway_config_invalid")
+                self.assertGreaterEqual(res["data"]["retry_after"], 300)
+                self.assertNotIn("private", str(res))
+                self.assertEqual(self.state.last_connect_id, "existing")
+                self.assertTrue(self.state.auth_refresh_pending)
+                self.assertFalse(self.state.power_result)
+                check.assert_not_called()
+        self.transport.post.assert_not_called()
+
+    def test_missing_local_gateway_preserves_pending_release_and_boot_guard_across_restart(self):
+        row = self.set_boot_policy()
+        self.state.last_connect_id = "old-registration"
+        self.state.power_target = "bound"
+        self.state.power_result = "accepted"
+        self.state.auth_refresh_pending = True
+        self.state.device_trusted = True
+        self.transport.post.return_value = reply({**OK, "body": [row]})
+        with patch.dict("os.environ", {"YD_CAG_HOST": "127.0.0.1", "YD_CAG_PORT": "18899"}), patch.object(
+            bridge, "local_gateway_listening", side_effect=[False, True]
+        ) as check, patch.object(bridge, "start_desktop_session") as start:
+            with patch.object(bridge.time, "time", return_value=1000):
+                first = self.run_cmd()
+            self.assertFalse(first["ok"])
+            data = first["data"]
+            self.assertEqual((data["action"], data["failure_kind"]), ("gateway_unavailable", "gateway_not_listening"))
+            self.assertEqual((data["power_state"], data["retry_after"]), ("unknown", 300))
+            self.assertFalse(data["password_recovery"])
+            self.reload_login()
+            self.assertEqual((self.state.access_token, self.state.access_ticket), ("old", "ticket"))
+            self.assertTrue(self.state.auth_refresh_pending and self.state.device_trusted)
+            self.assertEqual(self.state.power_result, "accepted")
+            self.assertEqual(self.state.last_connect_id, "old-registration")
+            self.args.settings["mode"] = "periodic"
+            with patch.object(bridge.time, "time", return_value=1100):
+                early = self.run_cmd()["data"]
+            self.assertEqual((early["action"], early["retry_after"], early["fail_streak"]), ("gateway_unavailable", 200, 1))
+            check.assert_called_once_with("127.0.0.1", "18899")
+            self.transport.post.assert_not_called()
+            with patch.object(bridge.time, "time", return_value=1300):
+                later = self.run_cmd()["data"]
+            self.assertEqual((later["action"], later["auto_power_on"]), ("power_unconfirmed", "held"))
+            self.assertEqual(self.paths, [service.GET_DEVICE_INFO_PATH])
+            start.assert_not_called()
+
+    def test_gateway_check_does_not_run_on_healthy_ticks_or_before_deadlines(self):
+        self.transport.post.return_value = reply(OK)
+        with patch.object(bridge, "_desktop_gateway_override") as check:
+            self.state.auth_required = True
+            self.assertEqual(self.run_cmd()["data"]["action"], "auth_required")
+            self.state.auth_required = False
+            with patch.object(bridge, "_settle_delay", return_value=75):
+                self.assertEqual(self.run_cmd()["data"]["action"], "settling")
+            self.state.desktop_retry_at = time.time() + 100
+            self.assertEqual(self.run_cmd()["data"]["action"], "recovery_backoff")
+            self.state.desktop_retry_at = 0
+            self.state.access_token = None
+            self.state.ticket_retry_at = time.time() + 200
+            self.state.ticket_fail_streak = 1
+            self.assertEqual(self.run_cmd()["data"]["action"], "ticket_pending")
+            self.transport.post.assert_not_called()
+            self.state.access_token = "old"
+            self.state.last_connect_id = "registered"
+            self.assertEqual(self.run_cmd(desktop=READY)["data"]["action"], "heartbeat")
+            self.account.mode = "login_only"
+            self.state.server_login_uid = "existing"
+            self.assertEqual(self.run_cmd()["data"]["action"], "login_heartbeat")
+            check.assert_not_called()
+        self.assertEqual(self.paths, [builders.UPDATE_SESSION_STATUS_PATH] * 2)
+
+    def test_gateway_request_failure_is_not_a_login_or_power_verdict(self):
+        self.set_boot_policy(mode="periodic")
+        self.transport.post.side_effect = [reply({**OK, "body": [{"machineId": "bound"}]}), reply(OK), reply(OK)]
+        with patch.object(bridge, "local_gateway_listening", return_value=None), patch.object(
+            bridge, "_fetch_csap", side_effect=ReadTimeout("private request")
+        ) as fetch, patch.object(bridge, "start_desktop_session") as start:
+            first = self.run_cmd()
+            data = first["data"]
+            self.assertEqual((data["action"], data["failure_kind"]), ("gateway_unavailable", "gateway_request_failed"))
+            self.assertGreater(data["retry_after"], 0)
+            self.assertEqual(data["power_state"], "unknown")
+            self.assertFalse(self.state.auth_required or self.state.client_connect_id or self.state.power_result)
+            self.assertNotIn("private", str(first))
+            self.assertNotIn("private", self.store.load_state("fixture").desktop_last_error)
+            self.assertEqual(self.run_cmd()["data"]["action"], "gateway_unavailable")
+            fetch.assert_called_once()
+            start.assert_not_called()
+        self.assertEqual(self.paths, [service.GET_DEVICE_INFO_PATH, builders.RECORD_DEVICE_INFO_PATH,
+                                      builders.UPDATE_SESSION_STATUS_PATH])
+
     def test_explicit_off_boots_once_then_waits_and_never_registers_early(self):
         row = self.set_boot_policy()
         off = reply({**OK, "body": [{"machineId": "other", "resourceStatus": "available"}, row]})
@@ -1056,6 +1260,20 @@ class AuthBoundaries(unittest.TestCase):
         for path in logs.glob("*.json"):
             self.assertNotIn("private-", path.read_text())
 
+    def test_login_health_requires_a_recent_confirmed_heartbeat(self):
+        script = runpy.run_path(str(ROOT.parent / "scripts/protocol-healthcheck.py"))
+        root = self.root / "fixture"
+        store = bridge.ConfigStore(root)
+        with patch.object(time, "time", return_value=1000):
+            for stamp, pending, expected in [(0, False, False), (1002, False, False), (879, False, False),
+                                             (950, True, False), (900, False, True)]:
+                self.state.auth_refresh_pending = pending
+                self.state.last_login_heartbeat_at = stamp
+                store.save_state("fixture", self.state)
+                _, failures = script["_checks"](root, mode="login_only", min_uptime=0, max_status_age=10,
+                                                interval_seconds=60)
+                self.assertEqual(not failures, expected, (stamp, pending))
+
     def test_health_counts_missing_enabled_but_not_disabled_stale_runtime(self):
         script = runpy.run_path(str(ROOT.parent / "scripts/protocol-healthcheck.py"))
         db = sqlite3.connect(self.root / "platform.db")
@@ -1064,6 +1282,10 @@ class AuthBoundaries(unittest.TestCase):
             db.executescript("""CREATE TABLE cloud_accounts(id TEXT, status TEXT, enabled INTEGER);
                 INSERT INTO cloud_accounts VALUES ("active", "auth_required", 1), ("disabled", "error", 0);""")
         self.assertEqual(script["_enabled_accounts"](self.root), [("active", "auth_required")])
+        self.assertEqual(script["_enabled_account_settings"](self.root), {})
+        with db:
+            db.execute("ALTER TABLE cloud_accounts ADD COLUMN mode TEXT DEFAULT 'login_only'")
+        self.assertEqual(script["_enabled_account_settings"](self.root), {"active": ("login_only", 30)})
         _, failures = script["_checks"](self.root / "missing", min_uptime=0, max_status_age=10)
         self.assertIn("desktop is not connected", failures)
         self.assertIn("login required or unavailable", failures)

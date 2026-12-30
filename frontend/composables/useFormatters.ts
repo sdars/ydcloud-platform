@@ -71,6 +71,7 @@ const STATUS_META: Record<string, StatusMeta> = {
   machine_missing: { label: '未找到绑定桌面', tone: 'danger' },
   settling: { label: '等待旧连接释放', tone: 'info' },
   control_error: { label: '云端状态同步异常', tone: 'warning' },
+  gateway_unavailable: { label: '桌面网关不可用', tone: 'danger' },
   need_sms: { label: '待短信验证', tone: 'warning' },
   login_failed: { label: '登录失败', tone: 'danger' },
   error: { label: '运行异常', tone: 'danger' },
@@ -103,6 +104,7 @@ const ACTION_LABELS: Record<string, string> = {
   connect: '建立会话',
   heartbeat: '会话心跳',
   connect_hold: '建立并保持会话',
+  gateway_unavailable: '桌面网关不可用',
   error: '运行异常'
 }
 
@@ -135,6 +137,7 @@ function ticketRotationLabel(value: unknown): string {
 }
 
 const DETAIL_LABELS: Record<string, string> = {
+  retry_after: '重试等待（秒）', control_ok: '状态上报已确认',
   last_close_kind: '最近断开原因', last_close_at: '最近断开时间', last_close_heartbeats: '断开前心跳数',
   need_sms: '需要短信验证', need_trust: '需要可信设备验证', has_token: '访问凭据',
   has_ticket: '登录票据', mobile: '绑定手机', verify: '票据换取', raw: '上游响应',
@@ -269,7 +272,7 @@ export function useFormatters() {
 
   function accountAttention(account: CloudAccount): boolean {
     return loginPaused(account.status) || ['error', 'auth_expired', 'ticket_pending', 'control_error', 'powered_off',
-      'power_stopping', 'power_unconfirmed', 'machine_missing'].includes(account.status)
+      'gateway_unavailable', 'power_stopping', 'power_unconfirmed', 'machine_missing'].includes(account.status)
   }
 
   function cloudLoginState(status: string, state?: ProtocolState | null): string {
@@ -285,6 +288,11 @@ export function useFormatters() {
   function exchangeNotice(account: Pick<CloudAccount, 'enabled'>): string {
     const next = account.enabled ? '守护会在等待期结束后重试。' : '守护已停用，请开启守护或稍后手动发现云桌面。'
     return '云端已签发票据，登录尚未完成。无需重填密码或验证码。' + next
+  }
+
+  function refreshOutcome(status: string, result?: Record<string, unknown>) {
+    if (status === 'ticket_pending') return 'pending'
+    return result?.control_ok === true && result.has_token === true ? 'confirmed' : 'unconfirmed'
   }
 
   function loginPaused(status?: string): boolean {
@@ -324,6 +332,7 @@ export function useFormatters() {
     function readable(value: unknown, key = ''): string {
       if (value === null || value === undefined || value === '') return '—'
       if (key === 'last_close_kind') return closeKind(String(value))
+      if (key === 'action' && value === 'gateway_unavailable') return actionLabel(value)
       if (key === 'last_close_at') return formatDate(Number(value) * 1000)
       if (typeof value === 'boolean') return value ? '是' : '否'
       if (typeof value === 'number') return new Intl.NumberFormat('zh-CN').format(value)
@@ -341,6 +350,12 @@ export function useFormatters() {
       if (rows.length >= 28 || depth > 2 || !value || typeof value !== 'object') return
       for (const [key, item] of Object.entries(value as Record<string, unknown>)) {
         // Never exempt arbitrary token/ticket strings from redaction.
+        if (!depth && key === 'failure_kind') {
+          if (item === 'gateway_config_invalid') rows.push({ label: '网关故障', value: '网关配置无效' })
+          if (item === 'gateway_not_listening') rows.push({ label: '网关故障', value: '本机端口未监听' })
+          if (item === 'gateway_request_failed') rows.push({ label: '网关故障', value: '桌面网关请求未完成' })
+          continue
+        }
         if (!depth && key === 'trust_source') {
           const text = typeof item === 'string' && TRUST_SOURCES.get(item)
           if (text) rows.push({ label: '可信验证依据', value: text })
@@ -388,7 +403,7 @@ export function useFormatters() {
   return {
     formatDate, relativeTime, statusMeta, actionLabel, channelLabel, modeLabel,
     authTypeLabel, maskPhone, maskIdentity, maskIdentifier, formatBytes, safeText, safeDisplay,
-    accountAttention, accountOnline, loginPaused, cloudLoginState, ticketRotationLabel, exchangeNotice,
+    accountAttention, accountOnline, loginPaused, cloudLoginState, ticketRotationLabel, exchangeNotice, refreshOutcome,
     closeKind, desktopStage, detailRows, logSummary
   }
 }

@@ -64,7 +64,8 @@ impl CloudAccount {
 
     fn needs_attention(&self) -> bool {
         self.login_incomplete() || matches!(self.status.as_str(),
-            "error" | "auth_expired" | "control_error" | "powered_off" | "power_stopping" | "power_unconfirmed" | "machine_missing")
+            "error" | "auth_expired" | "control_error" | "gateway_unavailable" | "powered_off" | "power_stopping"
+            | "power_unconfirmed" | "machine_missing")
     }
 }
 
@@ -748,7 +749,7 @@ impl Db {
         let accounts = {
             let conn = self.conn.lock().map_err(|_| anyhow!("db lock"))?;
             let mut stmt = conn.prepare_cached(
-                "SELECT id, status, mode, interval_seconds, last_run_at FROM cloud_accounts WHERE enabled=1",
+                "SELECT id, status, mode, interval_seconds, last_ok_at FROM cloud_accounts WHERE enabled=1",
             )?;
             let rows = stmt.query_map([], |row| Ok((
                 row.get::<_, String>(0)?, row.get::<_, String>(1)?, row.get::<_, String>(2)?,
@@ -757,9 +758,10 @@ impl Db {
             rows.collect::<rusqlite::Result<Vec<_>>>()?
         };
         let now = Utc::now().timestamp();
-        Ok(!accounts.is_empty() && accounts.iter().all(|(id, status, mode, interval, last_run)| {
-            let last = last_run.as_deref().and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok());
-            if !last.is_some_and(|t| (0..=interval.saturating_mul(2).max(60)).contains(&(now - t.timestamp()))) {
+        Ok(!accounts.is_empty() && accounts.iter().all(|(id, status, mode, interval, last_ok)| {
+            let max_age = interval.saturating_mul(2).max(60);
+            let last = last_ok.as_deref().and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok());
+            if !last.is_some_and(|t| (0..=max_age).contains(&(now - t.timestamp()))) {
                 return false;
             }
             if mode == "login_only" {
@@ -770,7 +772,9 @@ impl Db {
                 let Some(state) = std::fs::read(state_file).ok().and_then(|v| serde_json::from_slice::<Value>(&v).ok()) else {
                     return false;
                 };
-                return state["auth_required"] != true
+                return state["auth_required"] != true && state["auth_refresh_pending"] != true
+                    && state["last_login_heartbeat_at"].as_f64().is_some_and(|t|
+                        t > 0.0 && (-1.0..=max_age as f64).contains(&(now as f64 - t)))
                     && state["access_token"].as_str().is_some_and(|t| !t.trim().is_empty());
             }
             if !matches!(status.as_str(), "online" | "connected" | "heartbeat_ok") {

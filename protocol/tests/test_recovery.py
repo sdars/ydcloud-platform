@@ -8,8 +8,11 @@ import tempfile
 import threading
 import time
 import unittest
+from ipaddress import ip_address
 from pathlib import Path
 from unittest.mock import Mock, patch
+
+from requests.exceptions import ReadTimeout
 
 ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
@@ -24,6 +27,7 @@ from ydcloudpc.desktop_session import (  # noqa: E402
     _status_has_desktop_tls,
 )
 from ydcloudpc.models import SessionState  # noqa: E402
+from ydcloudpc import csap  # noqa: E402
 from ydcloudpc.desktop_holder import write_reconnect_marker  # noqa: E402
 from ydcloudpc.recovery import (  # noqa: E402
     CAG_AUTH_FAILED,
@@ -32,6 +36,7 @@ from ydcloudpc.recovery import (  # noqa: E402
     TLS_STREAM_DESYNC,
     backoff_seconds,
     classify_desktop_failure,
+    local_gateway_listening,
 )
 from ydcloudpc.tls13_client import (  # noqa: E402
     TLS13Client,
@@ -40,6 +45,64 @@ from ydcloudpc.tls13_client import (  # noqa: E402
     _RecordReader,
     _hkdf_expand_label,
 )
+
+
+class GatewayTests(unittest.TestCase):
+    def test_loopback_lookup_matches_family_address_port_and_listen_state(self):
+        def row(ip, port=18899, state="0A"):
+            packed = ip_address(ip).packed
+            words = struct.unpack(f"={len(packed) // 4}I", packed)
+            address = "".join(f"{word:08X}" for word in words)
+            return f" 0: {address}:{port:04X} 00000000:0000 {state}\n"
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            v4, v6 = root / "tcp", root / "tcp6"
+            header = " sl local_address rem_address st\n"
+            check = lambda host="127.0.0.1", port="18899": local_gateway_listening(host, port, proc_net=root)
+            self.assertIsNone(check())
+            v4.write_text(header + row("127.0.0.2") + row("127.0.0.1", 18898) + row("127.0.0.1", state="01"))
+            self.assertIsNone(check())  # no IPv6 table: dual-stack unknown
+            v6.write_text(header)
+            self.assertIs(check("localhost"), False)
+            v6.write_text(header + row("::1"))
+            self.assertIs(check("LOCALHOST."), True)
+            self.assertIs(check(), False)
+            self.assertIs(check("::1"), True)
+            self.assertIs(check("127.0.0.2"), True)
+            self.assertIsNone(check("example.invalid"))
+            self.assertIsNone(check("192.0.2.1"))
+            self.assertIsNone(check(port=""))
+            self.assertIsNone(check(port="65536"))
+            v6.write_text(header + row("::"))
+            self.assertIsNone(check())
+            v6.write_text(header + row("::ffff:127.0.0.1"))
+            self.assertIs(check(), True)
+            v4.write_text(header + row("0.0.0.0"))
+            self.assertIs(check(), True)
+            v4.write_text(header + "unreadable\n")
+            self.assertIsNone(check())
+
+    def test_gateway_timeout_closes_only_owned_pools_and_never_logs_payloads(self):
+        target = csap.CsapTarget("private-machine", cag_addr="private.invalid", csap_host="private-host")
+        with tempfile.TemporaryDirectory() as directory, patch.object(csap.requests, "Session") as factory, patch.object(
+            csap, "build_csap_request", return_value=({}, {"private": True})
+        ):
+            owned = factory.return_value
+            owned.post.side_effect = ReadTimeout("private-url")
+            with self.assertRaises(ReadTimeout):
+                csap.fetch_connect_str(target, retries=0, log_dir=directory)
+            owned.close.assert_called_once()
+            owned.post.assert_called_once()
+            external = Mock()
+            external.post.return_value.status_code = 503
+            external.post.return_value.json.return_value = {"error": "private response"}
+            with self.assertRaises(csap.CsapError):
+                csap.fetch_connect_str(target, session=external, log_dir=directory)
+            external.close.assert_not_called()
+            records = [json.loads(p.read_text()) for p in Path(directory).glob("*.json")]
+            self.assertCountEqual([r["statusCode"] for r in records], [0, 503])
+            self.assertNotIn("private", str(records))
 
 
 class RecoveryClassificationTests(unittest.TestCase):

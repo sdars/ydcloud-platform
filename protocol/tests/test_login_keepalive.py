@@ -386,6 +386,46 @@ class LoginKeepaliveAndTrustTests(unittest.TestCase):
         self.assertEqual(confirmed["data"]["action"], "login_heartbeat")
         self.assertFalse(self.state.auth_refresh_pending)
 
+    def test_negative_login_report_keeps_the_old_timestamp_and_pending_confirmation(self) -> None:
+        self.state.server_login_uid = "fixture"
+        self.state.auth_refresh_pending = True
+        self.state.last_login_heartbeat_at = 123
+        self.transport.post.return_value = _reply({**OK, "body": {"success": False}, "message": "private"})
+        with patch.object(bridge, "_pulse_double_stream") as pulse:
+            res = self.run_cmd()
+            self.assertFalse(res["ok"] or res["data"]["control_ok"])
+            self.assertEqual(res["data"]["action"], "control_error")
+            self.assertNotIn("private", str(res))
+            pulse.assert_not_called()
+        with self.assertRaises(service.ProtocolError):
+            self.client.keepalive_login_session()
+        runner = CloudPcRunner(self.transport, self.account, self.state, self.device)
+        with self.assertRaises(service.ProtocolError):
+            runner.login_heartbeat_once()
+        self.assertTrue(self.state.auth_refresh_pending)
+        self.assertEqual(self.state.last_login_heartbeat_at, 123)
+        self.assertEqual(self.paths, [builders.UPDATE_SESSION_STATUS_PATH] * 3)
+
+    def test_partial_refresh_is_not_a_successful_confirmation(self) -> None:
+        self.state.server_login_uid = "fixture"
+        self.state.last_login_heartbeat_at = 123
+        self.transport.post.side_effect = [
+            _reply({**OK, "body": {"accessToken": "fixture-token"}}),
+            _reply({**OK, "body": False, "message": "private"}),
+        ]
+        with patch.object(bridge, "public_desktop_status", return_value={}), patch.object(
+            bridge, "_pulse_double_stream"
+        ) as pulse:
+            res = self.run_cmd(bridge.cmd_refresh_session)
+            pulse.assert_not_called()
+        self.assertFalse(res["ok"] or res["data"]["control_ok"])
+        self.assertEqual(res["data"]["action"], "control_error")
+        self.assertNotIn("private", str(res))
+        saved = self.store.load_state("acct1")
+        self.assertTrue(saved.auth_refresh_pending)
+        self.assertEqual(saved.last_login_heartbeat_at, 123)
+        self.assertEqual(self.paths, [service.VERIFY_ACCESS_TICKET_PATH, builders.UPDATE_SESSION_STATUS_PATH])
+
     def test_refresh_session_and_trust_devices_commands(self) -> None:
         self.transport.post.side_effect = [
             _reply({**OK, "body": {"accessToken": "refreshed-tok"}}),

@@ -191,7 +191,7 @@ def confirmed_off(response: Any, account: AccountConfig) -> bool:
 def check_desktop_ready(response: Any, machine_id: str | None) -> None:
     """Use the bound machine only. A transitional resource overrides available."""
     require_authorized(response)
-    if not is_ok(response):
+    if not acknowledged(response):
         raise ProtocolError("云桌面状态查询失败")
     if not machine_id:
         raise DesktopUnavailable("machine_missing", "尚未选择云桌面")
@@ -468,7 +468,7 @@ class CloudPcProtocolClient:
         payload = record_device_info_payload(self.state, self.device)
         resp = self.transport.post(RECORD_DEVICE_INFO_PATH, payload).response
         require_authorized(resp)
-        if not is_ok(resp):
+        if not acknowledged(resp):
             raise ProtocolError("设备登记失败")
         self._update_state_from_response(resp)
         login_uid = find_nested_value(resp, "loginUid")
@@ -499,7 +499,7 @@ class CloudPcProtocolClient:
             device=self.device,
         )
         resp = self.transport.post(UPDATE_SESSION_STATUS_PATH, payload).response
-        if login_status == LOGIN_STATUS_ONLINE and is_ok(resp) and not auth_denied(resp):
+        if login_status == LOGIN_STATUS_ONLINE and acknowledged(resp) and not auth_denied(resp):
             self.state.last_login_heartbeat_at = time.time()
         return resp
 
@@ -518,7 +518,7 @@ class CloudPcProtocolClient:
             connect_status_items=connect_status_items or [],
         )
         require_authorized(resp)
-        if not is_ok(resp):
+        if not acknowledged(resp):
             raise ProtocolError("云端未确认登录态保活上报")
         self.state.auth_refresh_pending = False
         return resp
@@ -572,7 +572,7 @@ class CloudPcProtocolClient:
         )
         resp = self.transport.post(MACHINE_CONNECT_PATH, payload).response
         require_authorized(resp)
-        if not is_ok(resp):
+        if not acknowledged(resp):
             raise ProtocolError("云桌面登记失败")
         connect_id = find_nested_value(resp, "connectId")
         if connect_id not in (None, ""):
@@ -582,7 +582,7 @@ class CloudPcProtocolClient:
     def login_user_info(self) -> Any:
         payload = {"accessToken": self.state.access_token or "", "deviceUid": self.device.device_uid}
         resp = self._cem_post(GET_LOGIN_USER_INFO_PATH, payload).response
-        if is_ok(resp):
+        if acknowledged(resp):
             self._update_state_from_response(resp)
         return resp
 
@@ -667,7 +667,7 @@ class CloudPcProtocolClient:
         for fetch in (self.get_device_info, self.get_desktop_status, self.login_user_info):
             resp = fetch()
             require_authorized(resp)
-            if is_ok(resp):
+            if acknowledged(resp):
                 received = True
                 candidates.extend(extract_machine_candidates(resp))
         if not received:

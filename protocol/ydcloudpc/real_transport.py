@@ -110,7 +110,7 @@ class CemHttpTransport:
             parsed = {"rawText": resp.text}
         # HTTP failure cannot be turned into either a successful issuance or
         # a credential rejection by a generic gateway body.
-        if resp.status_code >= 400 and resp.status_code not in (401, 403):
+        if not 200 <= resp.status_code < 300 and resp.status_code not in (401, 403):
             parsed = {"errorCode": resp.status_code, "errorMessage": "云端请求未成功"}
         elif decrypt and isinstance(parsed, dict) and "params" in parsed:
             try:
@@ -141,7 +141,7 @@ class CemHttpTransport:
             isinstance(item, Mapping) and item.get("connectStatus") is False
             for item in rr.request.get("connectList") or ()
         )
-        accepted = acknowledged(rr.response) if rr.path in _AUTH_PATHS else is_ok(rr.response)
+        accepted = acknowledged(rr.response)
         ok = 200 <= rr.status_code < 300 and accepted and not reason
         # No new files for normal heartbeats. A disconnect/logout is a rare
         # state transition; keep only non-identifying evidence of its meaning.
@@ -163,6 +163,8 @@ class CemHttpTransport:
             if reason:
                 record["authReason"] = reason
             if status_update:
+                if not accepted and is_ok(rr.response):
+                    record["ackRejected"] = True
                 record["event"] = "logout" if rr.request.get("loginStatus") == LOGIN_STATUS_LOGOUT else (
                     "disconnect" if release else "status")
         else:

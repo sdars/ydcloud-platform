@@ -19,7 +19,7 @@ const auth = useAuth()
 const toast = useToast()
 const {
   formatDate, relativeTime, statusMeta, modeLabel, authTypeLabel, maskIdentity,
-  loginPaused, cloudLoginState, ticketRotationLabel, exchangeNotice, closeKind, maskIdentifier, maskPhone, formatBytes, channelLabel, desktopStage, actionLabel, logSummary, safeText, safeDisplay
+  loginPaused, cloudLoginState, ticketRotationLabel, exchangeNotice, refreshOutcome, closeKind, maskIdentifier, maskPhone, formatBytes, channelLabel, desktopStage, actionLabel, logSummary, safeText, safeDisplay
 } = useFormatters()
 
 const accountId = computed(() => String(route.params.id || ''))
@@ -193,12 +193,18 @@ async function refreshSession() {
   if (!account.value || actionBusy.value) return
   setBusy('refresh-session')
   try {
-    const res = await request<{ account: CloudAccount; result?: Record<string, unknown> }>(
+    const res = await request<CloudAccount | { account: CloudAccount; result?: Record<string, unknown> }>(
       `/api/accounts/${account.value.id}/refresh-session`,
       { method: 'POST' }
     )
-    if (detail.value && res?.account) detail.value.account = res.account
-    toast.success('凭据已刷新', '访问凭据与登录态已同步')
+    // HTTP 202 returns the waiting account itself, not a confirmed result.
+    const updated = 'account' in res ? res.account : res
+    const result = 'account' in res ? res.result : undefined
+    if (detail.value) detail.value.account = updated
+    const outcome = refreshOutcome(updated.status, result)
+    if (outcome === 'pending') toast.info(statusMeta(updated.status).label, exchangeNotice(updated))
+    else if (outcome === 'confirmed') toast.success('访问凭据已更新', ticketRotationLabel(result?.ticket_rotation) || '登录状态上报已确认')
+    else toast.info('刷新结果待确认', '尚未收到有效的登录状态回执。')
     await refreshAll(false)
   } catch (error: unknown) {
     toast.error('凭据刷新未完成', error instanceof Error ? error.message : '请稍后重试')

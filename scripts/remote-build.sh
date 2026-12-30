@@ -44,7 +44,7 @@ image="ydcloud-platform:$name"
 # Never send runtime state, environment files, credentials or cached dependencies.
 {
     git ls-files -z -- Dockerfile .dockerignore docker-compose.yml backend/Cargo.toml backend/Cargo.lock backend/src frontend \
-        scripts/protocol-healthcheck.py 'protocol/*.py' 'protocol/*.c' 'protocol/*.h' 'protocol/*.sh'
+        scripts/protocol-healthcheck.py scripts/test-compose-gateway.py 'protocol/*.py' 'protocol/*.c' 'protocol/*.h' 'protocol/*.sh'
     git ls-files -oz --exclude-standard -- 'backend/src/*.rs' 'protocol/tests/test_*.py' 'frontend/tests/*.mjs'
 } | tar --exclude='cem_env.json' --exclude='*.env' --exclude='.env*' -cf - --null -T - |
     on_builder "cd '$remote' && mkdir src && tar -xf - -C src"
@@ -80,6 +80,7 @@ trap cleanup_build EXIT
 trap 'exit 130' INT TERM HUP
 cd src
 docker compose config --quiet
+TMPDIR="$PWD/.." python3 -B scripts/test-compose-gateway.py
 test -s ../codecs.list
 docker create --pull never --name "$name-codecs" --network none ydcloud-platform:buildmachine >/dev/null
 while read -r digest file; do

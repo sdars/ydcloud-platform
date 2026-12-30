@@ -18,7 +18,7 @@ from .builders import (
 )
 from .models import AccountConfig, DeviceProfile, SessionState
 from .redaction import redact
-from .service import AuthenticationRequired, ProtocolError, is_ok, require_authorized
+from .service import AuthenticationRequired, ProtocolError, acknowledged, require_authorized
 
 
 class Transport(Protocol):
@@ -40,7 +40,7 @@ class RunnerProtocolError(RuntimeError):
 
 def _check_report(response: Any) -> None:
     require_authorized(response)
-    if not is_ok(response):
+    if not acknowledged(response):
         raise ProtocolError("云端未确认会话上报")
 
 
@@ -69,7 +69,7 @@ class CloudPcRunner:
         if self.device is not None:
             record_resp = self.transport.post(RECORD_DEVICE_INFO_PATH, record_device_info_payload(self.state, self.device)).response
             require_authorized(record_resp)
-            if not is_ok(record_resp):
+            if not acknowledged(record_resp):
                 raise RunnerProtocolError("设备信息登记失败")
             login_uid = _find_nested_value(record_resp, "loginUid")
             if login_uid not in (None, ""):
@@ -109,7 +109,7 @@ class CloudPcRunner:
         )
         resp = self.transport.post(MACHINE_CONNECT_PATH, req).response
         require_authorized(resp)
-        if not is_ok(resp):
+        if not acknowledged(resp):
             raise RunnerProtocolError(_response_message(resp) or "machineConnect 失败")
         body = _response_body(resp)
         connect_id = (((body or {}).get("data") or {}).get("connectId") if isinstance(body, dict) else None)
@@ -143,7 +143,7 @@ class CloudPcRunner:
                 record_device_info_payload(self.state, self.device),
             ).response
             require_authorized(record_resp)
-            if not is_ok(record_resp):
+            if not acknowledged(record_resp):
                 raise RunnerProtocolError("设备信息登记失败")
             login_uid = _find_nested_value(record_resp, "loginUid")
             if login_uid not in (None, ""):

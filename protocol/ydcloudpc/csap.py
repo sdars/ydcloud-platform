@@ -7,8 +7,9 @@ import os
 import re
 import shlex
 import time
+from contextlib import closing, nullcontext
 from dataclasses import asdict, dataclass
-from datetime import datetime
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Mapping
 
@@ -430,43 +431,37 @@ def fetch_connect_str(
 
     url = f"https://{_host_for_url(target.cag_addr)}:{int(target.cag_port or 8899)}{CSAP_PATH}"
     headers = {"Content-Type": "application/xml", "X-Ap-sHost": target.csap_host}
-    sess = session or requests.Session()
     log_path = Path(log_dir) if log_dir else None
     if log_path:
         log_path.mkdir(parents=True, exist_ok=True)
 
-    last_exc: Exception | None = None
     status_code = 0
     parsed: Any = None
-    text = ""
-    inner: dict[str, Any] = {}
-    outer: dict[str, Any] = {}
-    for attempt in range(max(0, retries) + 1):
-        inner, outer = build_csap_request(target.machine_id, op_type=op_type, net_type=net_type)
-        body = _json_compact(outer).encode("utf-8")
-        try:
-            resp = sess.post(url, data=body, headers=headers, timeout=timeout, verify=verify_tls)
+    # A long-lived worker must release pools on failure as well as success.
+    # The caller retains ownership of an injected session.
+    with (nullcontext(session) if session is not None else closing(requests.Session())) as sess:
+        for attempt in range(max(0, retries) + 1):
+            _, outer = build_csap_request(target.machine_id, op_type=op_type, net_type=net_type)
+            body = _json_compact(outer).encode("utf-8")
+            try:
+                resp = sess.post(url, data=body, headers=headers, timeout=timeout, verify=verify_tls)
+            except requests.RequestException as exc:
+                if attempt >= max(0, retries):
+                    _write_csap_log(log_path, 0, error=exc)
+                    raise
+                time.sleep(attempt + 1)
+                continue
             status_code = resp.status_code
-            text = resp.text
             try:
                 parsed = resp.json()
-            except Exception:
-                parsed = {"rawText": text}
+            except ValueError:
+                parsed = None
             break
-        except requests.RequestException as exc:
-            last_exc = exc
-            if attempt >= max(0, retries):
-                _write_csap_log(log_path, target, url, headers, inner, outer, status_code, parsed, text, error=exc)
-                raise
-            time.sleep(attempt + 1)
-
-    if parsed is None and last_exc is not None:
-        raise last_exc
 
     connect_str = ""
     if isinstance(parsed, Mapping):
         connect_str = str(parsed.get("connectStr") or "")
-    _write_csap_log(log_path, target, url, headers, inner, outer, status_code, parsed, text)
+    _write_csap_log(log_path, status_code, has_result=bool(connect_str))
 
     if status_code < 200 or status_code >= 300:
         raise CsapError(f"CSAP HTTP 状态异常：{status_code}", parsed)
@@ -495,43 +490,27 @@ def fetch_connect_str(
         guest_auth=guest_auth,
         native_params=native_params,
     )
-    _write_connect_summary(log_path, result)
     return result
 
 
-def _write_csap_log(log_dir: Path | None, target: CsapTarget, url: str, headers: Mapping[str, str], inner: Mapping[str, Any], outer: Mapping[str, Any], status_code: int, parsed: Any, text: str, *, error: Exception | None = None) -> None:
+def _write_csap_log(log_dir: Path | None, status_code: int, *, has_result: bool = False,
+                    error: Exception | None = None) -> None:
+    # Never persist routing details, raw exceptions or connection material.
     if not log_dir:
         return
     record: dict[str, Any] = {
-        "time": datetime.utcnow().isoformat() + "Z",
-        "target": target.to_json(),
-        "url": url,
-        "headers": dict(headers),
-        "inner": dict(inner),
-        "outer": dict(outer),
+        "time": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
         "statusCode": status_code,
-        "response": parsed,
+        "hasResult": has_result,
     }
     if error is not None:
-        record["error"] = {"type": type(error).__name__, "message": str(error)}
-    elif not isinstance(parsed, Mapping):
-        record["rawText"] = text[:2000]
+        record["error"] = {"type": type(error).__name__}
     name = _safe_log_name("csap", suffix="error" if error else None)
-    (log_dir / name).write_text(json.dumps(redact(record), ensure_ascii=False, indent=2), encoding="utf-8")
-
-
-def _write_connect_summary(log_dir: Path | None, result: CsapConnectResult) -> None:
-    if not log_dir:
-        return
-    record = {
-        "time": datetime.utcnow().isoformat() + "Z",
-        "summary": result.summary(),
-    }
-    (log_dir / _safe_log_name("csap_connect_args")).write_text(json.dumps(redact(record), ensure_ascii=False, indent=2), encoding="utf-8")
+    (log_dir / name).write_text(json.dumps(record, ensure_ascii=False), encoding="utf-8")
 
 
 def _safe_log_name(stem: str, suffix: str | None = None) -> str:
-    ts = datetime.utcnow().strftime("%Y%m%dT%H%M%S%fZ")
+    ts = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
     s = stem if suffix is None else f"{stem}_{suffix}"
     safe = "".join(c if c.isalnum() or c in "._-" else "_" for c in s)
     return f"{ts}_{os.getpid()}_{safe}.json"

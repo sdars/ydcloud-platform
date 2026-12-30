@@ -5,10 +5,12 @@ from __future__ import annotations
 import argparse
 from contextlib import ExitStack, redirect_stdout
 from io import StringIO
+from ipaddress import ip_address
 import dataclasses
 import json
 import math
 import os
+import re
 import sys
 import time
 from pathlib import Path
@@ -49,6 +51,7 @@ from ydcloudpc.recovery import (
     TLS_STREAM_DESYNC,
     backoff_seconds,
     classify_desktop_failure,
+    local_gateway_listening,
 )
 from ydcloudpc.scheduler import CloudPcRunner
 from ydcloudpc.service import (
@@ -351,19 +354,19 @@ def _post_session_status_with_retry(transport, payload: dict[str, Any], attempts
         rr = transport.post(UPDATE_SESSION_STATUS_PATH, payload)
         response = rr.response
         require_authorized(response)
-        if is_ok(response):
-            return response, getattr(rr, "status_code", 200)
+        http = int(getattr(rr, "status_code", 200) or 0)
+        if acknowledged(response) and 200 <= http < 300:
+            return response, http
         code = response_error_code(response)
         state = str((response or {}).get("state") if isinstance(response, dict) else "").upper()
         # A business EXCEPTION can also represent throttling or a permanent
         # rejection. Only retry unambiguous transient server errors here.
-        http = int(getattr(rr, "status_code", 0) or 0)
         transient = http != 429 and code != "429" and (
             500 <= http < 600 or code in {"500", "502", "503", "504"}
             or (state == "EXCEPTION" and not code)
         )
         if not transient or index + 1 >= max(1, attempts):
-            return response, getattr(rr, "status_code", 0)
+            return (response if 200 <= http < 300 else None), http
         time.sleep(0.75 * (index + 1))
     return response, 0
 
@@ -393,17 +396,27 @@ def _report_active_session(
         require_authorized(response)
         if holder_account is not None and not desktop_status_live(public_desktop_status(holder_account)):
             raise HolderDisconnectedDuringReport("状态上报期间桌面连接已断开")
-        if is_ok(response):
+        control_ok, warning = _report_outcome(response)
+        if control_ok:
             state.auth_refresh_pending = False
             state.last_login_heartbeat_at = time.time()
-        return response, status
+        return control_ok, status, warning
     except (RequestException, TimeoutError, ConnectionError) as exc:
         # The holder can exit while a read is blocked. Let the existing
         # desktop recovery path handle an actual disconnect.
         if holder_account is not None and not desktop_status_live(public_desktop_status(holder_account)):
             raise HolderDisconnectedDuringReport("状态上报期间桌面连接已断开") from exc
         # Never include a signed URL or the raw exception in job history.
-        return {"message": f"CEM 状态上报暂不可用 ({type(exc).__name__})"}, 0
+        return False, 0, f"CEM 状态上报暂不可用 ({type(exc).__name__})"
+
+
+def _report_outcome(response: Any) -> tuple[bool, str]:
+    # Provider errors can contain a full request or signed URL.
+    if acknowledged(response):
+        return True, ""
+    if is_ok(response):
+        return False, "状态上报外层成功，但业务结果明确失败"
+    return False, "云端未确认状态上报"
 
 
 def _release_control_session(
@@ -526,6 +539,63 @@ def _settle_delay(args: argparse.Namespace, now: float) -> int:
     return math.ceil(_reconnect_settle_seconds(_read_reconnect_marker(args.account_id), now))
 
 
+GATEWAY_ERRORS = {
+    "gateway_config_invalid": "桌面网关配置无效，请检查地址和端口是否成对设置且未指向本机控制台。已暂停连接和自动开机。",
+    "gateway_not_listening": "本机桌面网关端口未监听，请检查网关服务和端口配置。已暂停连接和自动开机。",
+    "gateway_request_failed": "桌面网关请求未完成，等待退避后重试。",
+}
+
+
+class GatewayUnavailable(RuntimeError):
+    def __init__(self, kind: str):
+        self.kind = kind
+        super().__init__(GATEWAY_ERRORS[kind])
+
+
+def _desktop_gateway_override() -> tuple[str, int] | None:
+    """Resolve the optional override once, before any registration or power action."""
+    host = os.environ.get("YD_CAG_HOST", "").strip()
+    port = os.environ.get("YD_CAG_PORT", "").strip()
+    if not host and not port:
+        return None
+    if not host or not re.fullmatch(r"[0-9]{1,5}", port) or not 1 <= int(port) <= 65535:
+        raise GatewayUnavailable("gateway_config_invalid")
+
+    if host.startswith("[") and host.endswith("]") and ":" in host:
+        host = host[1:-1]
+    if "%" in host:
+        raise GatewayUnavailable("gateway_config_invalid")
+    try:
+        addr = ip_address(host)
+    except ValueError:
+        # Accept a bare DNS name, not a URL, userinfo or inline port.
+        name = host.removesuffix(".").lower()
+        if (len(name) > 253 or re.fullmatch(r"[0-9.]+", name) or any(
+                not re.fullmatch(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?", label)
+                for label in name.split("."))):
+            raise GatewayUnavailable("gateway_config_invalid") from None
+        local = name == "localhost" or name.endswith(".localhost")
+    else:
+        addr = getattr(addr, "ipv4_mapped", None) or addr
+        if addr.is_unspecified or addr.is_multicast:
+            raise GatewayUnavailable("gateway_config_invalid")
+        host = str(addr)
+        local = addr.is_loopback
+    number = int(port)
+    if local and number == _env_int("PORT", 55088, low=1, high=65535):
+        raise GatewayUnavailable("gateway_config_invalid")
+    return host, number
+
+
+def _gateway_wait(mode: str, state: SessionState, args, client, delay: int) -> None:
+    kind = state.desktop_last_failure_kind
+    out(False, {"mode": mode, "action": "gateway_unavailable", "failure_kind": kind,
+                "control_ok": False, "password_recovery": False, "power_state": "unknown",
+                "fail_streak": state.desktop_fail_streak, "retry_after": delay,
+                "connect_id": state.last_connect_id, **_ticket_evidence(client),
+                **_close_evidence(args.runtime)}, GATEWAY_ERRORS[kind])
+
+
 def _record_desktop_failure(
     state: SessionState,
     desktop: Any,
@@ -534,12 +604,13 @@ def _record_desktop_failure(
     now: float,
     *,
     args: argparse.Namespace | None = None,
+    kind: str = "",
 ) -> dict[str, Any]:
     effective_status = status if isinstance(status, dict) and status else {}
     if not effective_status and isinstance(desktop, dict) and isinstance(desktop.get("status"), dict):
         effective_status = desktop["status"]
     reason = _desktop_failure_reason(desktop, effective_status) or str(redact(fallback))[:300]
-    kind = classify_desktop_failure(effective_status, reason)
+    kind = kind or classify_desktop_failure(effective_status, reason)
     streak = int(getattr(state, "desktop_fail_streak", 0) or 0) + 1
     base_delay = _env_int("YD_DATAPLANE_BACKOFF_BASE", 30, low=5, high=300)
     if kind in (TLS_RECORD_AUTH_FAILED, TLS_STREAM_DESYNC):
@@ -549,6 +620,9 @@ def _record_desktop_failure(
         base=base_delay,
         cap=_env_int("YD_DATAPLANE_BACKOFF_MAX", 600, low=30, high=3600),
     )
+    if kind in {"gateway_not_listening", "gateway_config_invalid"}:
+        # At most one passive recheck per five minutes, even across restarts.
+        delay = max(delay, 300)
     # A failed holder normally writes its teardown marker before returning.
     # Do not wake a fresh worker just to learn the guest is still settling.
     if args is not None:
@@ -857,7 +931,7 @@ def _auto_boot(store, client, device_info) -> tuple[str, int, str, str]:
         if state.power_result:
             if state.power_result == "accepted" and age < BOOT_WAIT:
                 return "power_starting", 30, "waiting", "云端已受理开机，等待桌面就绪"
-            return "power_unconfirmed", 300, "held", "本次关机已尝试开机，尚未确认恢复，不重复下发"
+            return "power_unconfirmed", 300, "held", "当前已关机，上次开机尝试后未确认桌面连接，不重复下发"
         if age < BOOT_COOLDOWN:
             return "powered_off", min(BOOT_COOLDOWN, math.ceil(BOOT_COOLDOWN - age)), "cooldown", "开机冷却中，到期后重新核对电源状态"
     _begin_boot(store, account, state)
@@ -953,7 +1027,8 @@ def cmd_status(args: argparse.Namespace) -> None:
     out(True, info)
 
 
-def _fetch_csap(client: CloudPcProtocolClient, account: AccountConfig, log_dir: str | None = None, *, device_info=None):
+def _fetch_csap(client: CloudPcProtocolClient, account: AccountConfig, log_dir: str | None = None, *,
+                device_info=None, gateway: tuple[str, int] | None = None):
     if device_info is None:
         device_info = client.get_device_info()
         check_desktop_ready(device_info, account.machine_id)
@@ -965,15 +1040,10 @@ def _fetch_csap(client: CloudPcProtocolClient, account: AccountConfig, log_dir: 
     # may be a control-only gateway that accepts TLS but never emits REDQ or
     # the main SPICE init sequence.
     target = next((t for t in targets if "cag2" in (getattr(t, "cag_name", "") or "")), targets[0])
-    cag_host_override = os.environ.get("YD_CAG_HOST", "").strip()
-    cag_port_override = os.environ.get("YD_CAG_PORT", "").strip()
-    fetch_target = target
-    if cag_host_override:
-        fetch_target = dataclasses.replace(fetch_target, cag_addr=cag_host_override)
-    if cag_port_override:
-        fetch_target = dataclasses.replace(fetch_target, cag_port=int(cag_port_override))
-    result = fetch_connect_str(fetch_target, log_dir=log_dir, timeout=20.0, retries=1)
-    summary = result.summary()
+    # Both stages must use the same validated override, or neither.
+    fetch_target = dataclasses.replace(target, cag_addr=gateway[0], cag_port=gateway[1]) if gateway else target
+    # The scheduler owns the retry deadline; don't block the shared worker.
+    result = fetch_connect_str(fetch_target, log_dir=log_dir, timeout=20.0, retries=0)
     # Use RAW native/parsed options (not redacted summary) for desktop session.
     raw_opts = {}
     for parsed in (result.native_parsed_args, result.parsed_args):
@@ -990,8 +1060,8 @@ def _fetch_csap(client: CloudPcProtocolClient, account: AccountConfig, log_dir: 
         except Exception:
             return default
     session_params = {
-        "ag_ip": str(cag_host_override or raw_opts.get("--ag-ip") or target.cag_addr or ""),
-        "ag_port": _as_int(cag_port_override or raw_opts.get("--ag-port") or target.cag_port or 8899, 8899),
+        "ag_ip": gateway[0] if gateway else str(raw_opts.get("--ag-ip") or target.cag_addr or ""),
+        "ag_port": gateway[1] if gateway else _as_int(raw_opts.get("--ag-port") or target.cag_port or 8899, 8899),
         "spice_key": str(raw_opts.get("-k") or ""),
         "ice_port": _as_int(raw_opts.get("--proxy-sport") or 0, 0),
         "dest_host": str(raw_opts.get("-h") or raw_opts.get("--hv6") or ""),
@@ -1004,7 +1074,7 @@ def _fetch_csap(client: CloudPcProtocolClient, account: AccountConfig, log_dir: 
         "mobile": str(getattr(client.state, "mobile", "") or account.username or ""),
         "client_profile": str(getattr(client.device, "client_profile", "android") or "android"),
     }
-    return {"summary": summary, "session_params": session_params, "target": target.to_json()}
+    return {"session_params": session_params}
 
 
 def cmd_ensure_connected(args: argparse.Namespace) -> None:
@@ -1034,7 +1104,7 @@ def cmd_stop_session(args: argparse.Namespace) -> None:
             response, release_http_status = _release_control_session(
                 transport, state, state.last_connect_id, device=device,
             )
-            release_ok = is_ok(response)
+            release_ok = acknowledged(response)
         except (AuthenticationRequired, RequestException, TimeoutError, ConnectionError):
             # Keep the pending release until a valid login and the next tick.
             pass
@@ -1070,6 +1140,7 @@ def cmd_keepalive_tick(args: argparse.Namespace) -> None:
     mode = (account.mode or "periodic").lower()
     desktop = {}
     device_info = None
+    gateway = None
 
     if mode == "login_only":
         _keepalive_login_only(store, client, account, device, state, transport, args)
@@ -1080,7 +1151,10 @@ def cmd_keepalive_tick(args: argparse.Namespace) -> None:
         if live_before:
             desktop = {"ok": True, "reused": True, "status": ds}
         else:
-            csap = _fetch_csap(client, account, args.log_dir or None, device_info=device_info)
+            try:
+                csap = _fetch_csap(client, account, args.log_dir or None, device_info=device_info, gateway=gateway)
+            except (RequestException, TimeoutError, ConnectionError) as exc:
+                raise GatewayUnavailable("gateway_request_failed") from exc
             desktop = public_start_result(start_desktop_session(args.account_id, csap["session_params"]))
         return {"desktopSession": desktop}
 
@@ -1115,6 +1189,9 @@ def cmd_keepalive_tick(args: argparse.Namespace) -> None:
             retry_after = max(1, min(3600, math.ceil(retry_at - now)), settle)
             if _already_waiting(client, wait=retry_after):
                 return
+            if state.desktop_last_failure_kind in GATEWAY_ERRORS and not state.auth_required:
+                _gateway_wait(mode, state, args, client, retry_after)
+                return
             out(False, {
                 "mode": mode,
                 "action": "recovery_backoff",
@@ -1133,6 +1210,15 @@ def cmd_keepalive_tick(args: argparse.Namespace) -> None:
                         **_close_evidence(args.runtime)},
                 f"上次连接正在释放，{settle} 秒后重试")
             return
+
+        # Never probe a live holder, change the configured route, or infer
+        # an account/power failure from an absent local forwarding service.
+        if not live_before and account.machine_id and not state.auth_required:
+            if _already_waiting(client):
+                return
+            gateway = _desktop_gateway_override()
+            if gateway and local_gateway_listening(gateway[0], str(gateway[1])) is False:
+                raise GatewayUnavailable("gateway_not_listening")
 
         if state.auth_required or not (state.access_token or state.access_ticket):
             save_progress(store, args.account_id, account, state)
@@ -1176,16 +1262,12 @@ def cmd_keepalive_tick(args: argparse.Namespace) -> None:
         # 周期模式：为避免云电脑停在登录认证，同样保持连接/桌面会话。
         if client.state.last_connect_id:
             if live_before:
-                resp, control_http_status = _report_active_session(
+                control_ok, control_http_status, warning = _report_active_session(
                     transport,
                     client.state,
                     client.state.last_connect_id,
                     holder_account=args.account_id,
                     device=device,
-                )
-                control_ok = is_ok(resp) if isinstance(resp, dict) else False
-                warning = "" if control_ok else (
-                    response_message(resp) if isinstance(resp, dict) else "CEM 状态上报暂不可用"
                 )
                 # Piggyback a bounded DoubleStream pulse on existing desktop heartbeats
                 # when due (no extra polling timer or child process).
@@ -1217,7 +1299,7 @@ def cmd_keepalive_tick(args: argparse.Namespace) -> None:
             release_resp, release_http_status = _release_control_session(
                 transport, client.state, client.state.last_connect_id, device=device,
             )
-            if not is_ok(release_resp):
+            if not acknowledged(release_resp):
                 raise ProtocolError("旧连接释放未确认，保留登记并等待退避重试")
             release_info = {"ok": True, "http_status": release_http_status}
             client.state.last_connect_id = None
@@ -1232,15 +1314,13 @@ def cmd_keepalive_tick(args: argparse.Namespace) -> None:
         control_http_status = 0
 
         if result.connected and result.connect_id and desktop_ok:
-            resp, control_http_status = _report_active_session(
+            control_ok, control_http_status, control_message = _report_active_session(
                 transport,
                 client.state,
                 result.connect_id,
                 holder_account=args.account_id,
                 device=device,
             )
-            control_ok = is_ok(resp)
-            control_message = response_message(resp) if not control_ok else ""
             _mark_desktop_success(client.state, account.machine_id, ds, control_ok)
             save_progress(store, args.account_id, account, client.state)
             out(True, {
@@ -1263,7 +1343,7 @@ def cmd_keepalive_tick(args: argparse.Namespace) -> None:
             release_resp, release_http_status = _release_control_session(
                 transport, client.state, result.connect_id, device=device,
             )
-            if not is_ok(release_resp):
+            if not acknowledged(release_resp):
                 raise ProtocolError("连接释放未确认，等待退避重试")
             release_info = {"ok": True, "http_status": release_http_status}
         client.state.last_connect_id = None
@@ -1308,6 +1388,12 @@ def cmd_keepalive_tick(args: argparse.Namespace) -> None:
             "failure": failure,
             "retry_after": retry_after,
         }, message)
+    except GatewayUnavailable as exc:
+        if exc.kind == "gateway_request_failed" and not state.last_connect_id:
+            state.client_connect_id = None
+        failure = _record_desktop_failure(state, {}, None, str(exc), time.time(), args=args, kind=exc.kind)
+        store.save_state(args.account_id, state)
+        _gateway_wait(mode, state, args, client, failure["retry_after"])
     except AuthenticationRequired as exc:
         _auth_failure(store, client, args, exc)
     except DesktopUnavailable as exc:
@@ -1391,14 +1477,13 @@ def _keepalive_login_only(
         )
         resp, http_status = _post_session_status_with_retry(transport, payload)
         require_authorized(resp)
-        control_ok = is_ok(resp)
+        control_ok, warning = _report_outcome(resp)
         if control_ok:
             state.auth_refresh_pending = False
             state.last_login_heartbeat_at = time.time()
 
         ds_info = _pulse_double_stream(transport, state, device, client=client) if control_ok else None
         save_progress(store, args.account_id, account, state)
-        warning = "" if control_ok else str(redact(response_message(resp) or "CEM 登录态上报暂不可用"))[:300]
         out(control_ok, {
             "mode": "login_only",
             "action": "login_heartbeat" if control_ok else "control_error",
@@ -1467,15 +1552,15 @@ def cmd_refresh_session(args: argparse.Namespace) -> None:
             ),
         )
         require_authorized(status_resp)
-        control_ok = is_ok(status_resp)
+        control_ok = acknowledged(status_resp)
         if control_ok:
             state.auth_refresh_pending = False
             state.last_login_heartbeat_at = time.time()
 
         ds_info = _pulse_double_stream(transport, state, device, client=client) if control_ok else None
         save_progress(store, args.account_id, account, state)
-        out(True, {
-            "action": "session_refreshed",
+        out(control_ok, {
+            "action": "session_refreshed" if control_ok else "control_error",
             "control_ok": control_ok,
             "control_http_status": http_status,
             "has_token": bool(state.access_token),
