@@ -14,7 +14,7 @@ import threading
 import time
 from types import SimpleNamespace
 import unittest
-from unittest.mock import MagicMock, patch
+from unittest.mock import ANY, MagicMock, patch
 
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric import rsa
@@ -430,6 +430,13 @@ class LoginKeepaliveAndTrustTests(unittest.TestCase):
             with self.subTest(value=invalid), patch.dict(os.environ, {"YD_TOKEN_REFRESH_AFTER_SECS": invalid}):
                 with self.assertRaises(ValueError):
                     bridge._proactive_refresh_due(self.state)
+                self.state.server_login_uid = "srv-1"
+                self.transport.post.return_value = _reply(OK)
+                result = self.run_cmd()
+                self.assertTrue(result["ok"])
+                self.assertEqual(result["data"]["proactive_refresh"]["result"], "config_invalid")
+                self.assertNotIn(service.VERIFY_ACCESS_TICKET_PATH, self.paths)
+                self.transport.post.reset_mock()
         with patch.dict(os.environ, {"YD_TOKEN_REFRESH_AFTER_SECS": "1200"}):
             self.assertTrue(bridge._proactive_refresh_due(self.state))
 
