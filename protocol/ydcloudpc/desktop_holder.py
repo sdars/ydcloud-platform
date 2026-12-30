@@ -35,7 +35,7 @@ def write_status(path: Path, payload: dict) -> None:
         # minimal recovery record so the scheduler can observe the failure and
         # restart/reconnect deliberately instead of seeing a stale "starting"
         # record with no live process.
-        text = json_dumps(
+        text = json.dumps(
             {
                 "ok": False,
                 "starting": False,
@@ -43,7 +43,9 @@ def write_status(path: Path, payload: dict) -> None:
                 "account_id": payload.get("account_id"),
                 "message": f"status serialization failed: {type(exc).__name__}: {exc}",
                 "updated_at": time.time(),
-            }
+            },
+            ensure_ascii=False,
+            default=str,
         )
     tmp.write_text(text, encoding="utf-8")
     tmp.replace(path)
