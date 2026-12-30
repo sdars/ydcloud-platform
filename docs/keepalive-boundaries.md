@@ -139,6 +139,20 @@ TypeError: Object of type bytes is not JSON serializable
   运行 `scripts/protocol-healthcheck.py` 可逐项检查所有启用账号，缺文件视为未就绪，
   已禁用账号的旧文件不参与统计。守护不保证云端永不撤销授权、关机或中断网络。
 
+## 凭证元数据与可信设备（2026-12-30）
+
+- 访问凭据和登录票据只保留非密摘要：类型、JWT 公共声明（iss/sub/exp/iat/scope 等）、
+  短 SHA-256 指纹和取得时间；原始 token/ticket 不进入状态文件、接口或日志。
+- 账号详情页展示 token 摘要、JWT 有效期和登录返回字段；`auth_meta` 只接受固定白名单
+  键，避免把第三方响应原样回显。
+- `getTrustDeviceList` 按真实字段投影（`trustDeviceList`、`deviceType`、
+  `recentLoginTime` 等），查询后写入 `trust_checked_at` / `trust_device_count` /
+  `trust_current_device_seen`。删除可信设备先确认云端已受理，再重新读取列表确认
+  云端 truth；当前设备默认保护，只有显式 `allow_current` 才允许删除。
+- 双向流 `cmd=18` 或换票明确返回 `ticket_invalid` 时，记录 `ticket_invalid_at`，
+  由 Rust 控制面在存在保存密码时发起一次独立 `recover-login`；每次事件最多一次，
+  不重放短信/双因子/可信验证挑战，普通 tick 本身不带密码。
+
 ## 访问凭据主动刷新（2026-12-30）
 
 - 线上协议日志统计：3480 次 `verifyAccessTicket` 成功签发后，347 次可观测的
