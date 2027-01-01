@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+- Route CAG/CSAP `connectStr` requests through a dedicated direct HTTP session
+  instead of inheriting `HTTP(S)_PROXY`; keep the configured proxy for the CEM
+  control API and add regression coverage that does not depend on gateway IPs.
+
 ## v1.0.11 — 2026-12-30
 
 - Persist non-secret token/ticket claims and trusted-device observations. Add

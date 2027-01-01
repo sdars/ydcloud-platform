@@ -108,6 +108,11 @@ TypeError: Object of type bytes is not JSON serializable
 - `gateway_unavailable / gateway_request_failed` 表示网关请求发生网络异常，不推断故障位置。
   等下次调度重试，释放本次创建的 HTTP 连接池。网关诊断只记录时间、HTTP 状态码、
   是否拿到结果及异常类型，不保存连接参数、请求、响应或异常文本。
+- `HTTP_PROXY` / `HTTPS_PROXY` 只作用于 CEM 控制面。`fetch_connect_str` 未接收外部
+  Session 时使用 `trust_env=False` 的独立 Session，CAG/CSAP 始终直连，不因云端下发
+  的网关地址变化而重新落入 HTTP 代理。不要用固定 CAG IP 的 `NO_PROXY` 清单代替这一边界。
+  桌面 TLS 与 DoubleStream 使用原始 socket，不受 HTTP 代理环境变量影响；调用方显式注入
+  Session 时，路由策略由该调用方负责。
 - 仅当明确使用隧道时，才核对其监听、启动配置和退出日志。默认部署无需创建隧道。
   控制台健康不能替代桌面就绪检查；不要通过清空开机记录、重新登录或改道来消除告警。
 

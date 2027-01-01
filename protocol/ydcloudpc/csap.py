@@ -411,6 +411,18 @@ def build_csap_request(machine_id: str, *, timestamp_ms: str | None = None, op_t
     return inner, outer
 
 
+def _direct_csap_session() -> requests.Session:
+    """Create a CAG/CSAP HTTP session that never inherits HTTP(S)_PROXY.
+
+    The configured HTTP proxy is for the CEM control API. CAG endpoints are
+    provider-assigned and can change; routing them through that proxy turns a
+    healthy direct endpoint into an intermittent TLS failure.
+    """
+    session = requests.Session()
+    session.trust_env = False
+    return session
+
+
 def fetch_connect_str(
     target: CsapTarget,
     *,
@@ -439,7 +451,9 @@ def fetch_connect_str(
     parsed: Any = None
     # A long-lived worker must release pools on failure as well as success.
     # The caller retains ownership of an injected session.
-    with (nullcontext(session) if session is not None else closing(requests.Session())) as sess:
+    owned_session = _direct_csap_session() if session is None else None
+    sess = owned_session if owned_session is not None else session
+    with (closing(owned_session) if owned_session is not None else nullcontext(sess)):
         for attempt in range(max(0, retries) + 1):
             _, outer = build_csap_request(target.machine_id, op_type=op_type, net_type=net_type)
             body = _json_compact(outer).encode("utf-8")
