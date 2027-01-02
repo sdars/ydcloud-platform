@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## v1.0.12 — 2027-01-02
 
 - Route CAG/CSAP `connectStr` requests through a dedicated direct HTTP session
   instead of inheriting `HTTP(S)_PROXY`; keep the configured proxy for the CEM
