@@ -29,6 +29,7 @@ from ydcloudpc.desktop_session import (  # noqa: E402
 from ydcloudpc.models import SessionState  # noqa: E402
 from ydcloudpc import csap  # noqa: E402
 from ydcloudpc.desktop_holder import write_reconnect_marker  # noqa: E402
+from ydcloudpc.real_transport import CemHttpTransport  # noqa: E402
 from ydcloudpc.recovery import (  # noqa: E402
     CAG_AUTH_FAILED,
     DATAPLANE_UNREACHABLE,
@@ -89,20 +90,40 @@ class GatewayTests(unittest.TestCase):
             csap, "build_csap_request", return_value=({}, {"private": True})
         ):
             owned = factory.return_value
+            owned.trust_env = True
             owned.post.side_effect = ReadTimeout("private-url")
             with self.assertRaises(ReadTimeout):
                 csap.fetch_connect_str(target, retries=0, log_dir=directory)
+            self.assertIs(owned.trust_env, False)
             owned.close.assert_called_once()
             owned.post.assert_called_once()
             external = Mock()
+            external.trust_env = True
             external.post.return_value.status_code = 503
             external.post.return_value.json.return_value = {"error": "private response"}
             with self.assertRaises(csap.CsapError):
                 csap.fetch_connect_str(target, session=external, log_dir=directory)
+            self.assertIs(external.trust_env, True)
             external.close.assert_not_called()
             records = [json.loads(p.read_text()) for p in Path(directory).glob("*.json")]
             self.assertCountEqual([r["statusCode"] for r in records], [0, 503])
             self.assertNotIn("private", str(records))
+
+    def test_csap_default_session_is_direct_while_cem_keeps_proxy_policy(self):
+        with patch.dict("os.environ", {"HTTPS_PROXY": "http://proxy.invalid:8080", "NO_PROXY": ""}):
+            direct = csap._direct_csap_session()
+            try:
+                self.assertIs(direct.trust_env, False)
+            finally:
+                direct.close()
+
+            env = Mock()
+            env.require_signing.return_value = None
+            transport = CemHttpTransport(env)
+            try:
+                self.assertIs(transport.session.trust_env, True)
+            finally:
+                transport.session.close()
 
 
 class RecoveryClassificationTests(unittest.TestCase):

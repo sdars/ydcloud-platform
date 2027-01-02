@@ -698,6 +698,7 @@ class AuthBoundaries(unittest.TestCase):
                     check.assert_not_called()
                 fetch.assert_called_once()
                 self.assertEqual(fetch.call_args.kwargs["retries"], 0)
+                self.assertNotIn("session", fetch.call_args.kwargs)
                 remote = fetch.call_args.args[0]
                 self.assertEqual((remote.cag_addr, remote.cag_port), expected_fetch)
                 start.assert_called_once()
